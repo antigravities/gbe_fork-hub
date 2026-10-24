@@ -380,6 +380,8 @@ void Steam_User_Stats::hub_download_entries(SteamLeaderboard_t board_handle, con
                         // our own row comes back with the real account's id; the game only knows the emu's
                         row.steam_id = e.value("isMe", false) ? local_id : CSteamID((uint64)e.value("steamId", (uint64)0));
                         row.rank = e.value("rank", 0);
+                        if (!e.value("isMe", false) && e.contains("name") && e["name"].is_string())
+                            classic_hub::remember_name(row.steam_id.ConvertToUint64(), e["name"].get<std::string>());
                         row.score = e.value("score", 0);
                         if (e.contains("details")) for (const auto &d : e["details"]) row.details.push_back(d.get<int32>());
                         rows.push_back(row);

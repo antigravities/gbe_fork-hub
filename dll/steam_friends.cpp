@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_friends.h"
+#include "dll/classic_hub.h"
 #include "dll/dll.h"
 
 #define SEND_FRIEND_RATE 4.0
@@ -181,6 +182,10 @@ Steam_Friends::Steam_Friends(Settings* settings, class Local_Storage* local_stor
 
 Steam_Friends::~Steam_Friends()
 {
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false; // name lookups still in flight must not touch us
+    }
     this->network->rmCallback(CALLBACK_ID_FRIEND, settings->get_local_steam_id(), &Steam_Friends::steam_friends_callback, this);
     this->network->rmCallback(CALLBACK_ID_FRIEND_MESSAGES, settings->get_local_steam_id(), &Steam_Friends::steam_friends_callback, this);
     this->network->rmCallback(CALLBACK_ID_USER_STATUS, settings->get_local_steam_id(), &Steam_Friends::steam_friends_callback, this);
@@ -382,7 +387,12 @@ const char* Steam_Friends::GetFriendPersonaName( CSteamID steamIDFriend )
         name = settings->get_local_name();
     } else {
         Friend *f = find_friend(steamIDFriend);
-        if (f) name = f->name().c_str();
+        if (f) {
+            name = f->name().c_str();
+        } else if (auto real = classic_hub::known_name(steamIDFriend.ConvertToUint64())) {
+            // a real steam account we learned about through the classic hub (leaderboards, lookups)
+            name = real;
+        }
     }
 
     PRINT_DEBUG("returned '%s'", name);
@@ -942,9 +952,21 @@ int Steam_Friends::GetFriendAvatar(CSteamID steamIDFriend)
 // if returns false, it means that we already have all the details about that user, and functions can be called immediately
 bool Steam_Friends::RequestUserInformation( CSteamID steamIDUser, bool bRequireNameOnly )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu", steamIDUser.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    //persona_change(steamIDUser, k_EPersonaChangeName);
+
+    // classic hub: unknown real steam accounts get looked up; the game hears back through PersonaStateChange_t
+    if (classic_hub::active() && steamIDUser != settings->get_local_steam_id() && !find_friend(steamIDUser)
+        && steamIDUser.BIndividualAccount() && !classic_hub::known_name(steamIDUser.ConvertToUint64())) {
+        auto alive = hub_alive;
+        classic_hub::request_names({ steamIDUser.ConvertToUint64() }, [this, alive](const std::vector<uint64_t> &got) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            for (auto id : got) persona_change((uint64)id, k_EPersonaChangeName);
+        });
+        return true;
+    }
+
     //We already know everything
     return false;
 }

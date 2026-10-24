@@ -66,6 +66,9 @@ public ISteamFriends
     std::map<std::string, std::string> reg{};
     std::string reg_nullptr{};
 
+    // classic hub name lookups check this before touching us after they come back
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true);
+
     Friend *find_friend(CSteamID id);
 
     void persona_change(CSteamID id, EPersonaChange flags);

@@ -7,6 +7,8 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <map>
+#include <set>
 #include <cstdlib>
 #include <deque>
 #include <mutex>
@@ -198,6 +200,64 @@ void post_async(const std::string &path, const std::string &json_body,
         PRINT_DEBUG("classic hub POST %s -> %li", path.c_str(), status);
         done(status >= 200 && status < 300, status, body);
     }).detach();
+}
+
+namespace {
+std::mutex names_mutex{};
+std::map<uint64_t, std::string> names{};   // nodes never move or get erased, so c_str() pointers stay valid
+std::set<uint64_t> names_in_flight{};
+}
+
+void remember_name(uint64_t steamid, const std::string &name)
+{
+    if (!steamid || name.empty()) return;
+    std::lock_guard<std::mutex> lock(names_mutex);
+    names.emplace(steamid, name); // keep the first one so pointers handed to the game never dangle
+}
+
+const char *known_name(uint64_t steamid)
+{
+    std::lock_guard<std::mutex> lock(names_mutex);
+    auto it = names.find(steamid);
+    return it == names.end() ? nullptr : it->second.c_str();
+}
+
+void request_names(const std::vector<uint64_t> &steamids, std::function<void(const std::vector<uint64_t> &)> done)
+{
+    if (!active()) return;
+
+    nlohmann::json ids = nlohmann::json::array();
+    std::vector<uint64_t> asked{};
+    {
+        std::lock_guard<std::mutex> lock(names_mutex);
+        for (auto id : steamids) {
+            if (!id || names.count(id) || names_in_flight.count(id)) continue;
+            names_in_flight.insert(id);
+            ids.push_back(id);
+            asked.push_back(id);
+        }
+    }
+    if (asked.empty()) return;
+
+    post_async("/api/personas", nlohmann::json{ {"ids", ids} }.dump(), [asked, done](bool ok, long, const std::string &body) {
+        std::vector<uint64_t> got{};
+        if (ok) {
+            try {
+                for (const auto &e : nlohmann::json::parse(body)) {
+                    uint64_t id = e.value("steamId", (uint64_t)0);
+                    std::string name = e.value("name", std::string());
+                    if (!id || name.empty()) continue;
+                    remember_name(id, name);
+                    got.push_back(id);
+                }
+            } catch (...) {}
+        }
+        {
+            std::lock_guard<std::mutex> lock(names_mutex);
+            for (auto id : asked) names_in_flight.erase(id);
+        }
+        if (!got.empty() && done) done(got);
+    });
 }
 
 } // namespace classic_hub

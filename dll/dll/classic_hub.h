@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace classic_hub {
 
@@ -24,6 +25,18 @@ bool active();
 // ok means a 2xx came back. Callers must lock whatever they touch inside done.
 void post_async(const std::string &path, const std::string &json_body,
                 std::function<void(bool ok, long status, const std::string &body)> done);
+
+// --- persona names of real steam accounts (shared by everything that needs "who is this steamid") ---
+
+// remembers a name learned from the hub (e.g. on a leaderboard row). First name wins; returned pointers stay valid.
+void remember_name(uint64_t steamid, const std::string &name);
+
+// the name if we know it, else nullptr. The pointer stays valid for the life of the process.
+const char *known_name(uint64_t steamid);
+
+// asks the hub for the names of ids we don't know yet (background thread). done(ids_that_got_a_name) runs on that
+// thread once the hub answered; it isn't called if nothing new arrived. Ids already being looked up aren't re-asked.
+void request_names(const std::vector<uint64_t> &steamids, std::function<void(const std::vector<uint64_t> &)> done);
 
 }
 
