@@ -264,3 +264,12 @@ It is only active when the environment has `GBE_CLASSIC_HUB_URL` and `GBE_CLASSI
 them); otherwise it does nothing. Hook point: `Steam_User_Stats::set_achievement_internal`, right where gbe marks an
 achievement earned for the first time. Requests go out from a detached worker thread via the emu's libcurl, 5 tries with
 backoff on connection errors / 5xx, so the game never blocks on the network.
+
+## Compiler cache
+
+If `sccache` is installed (`sudo apt install sccache`, 0.13.0 used here), the generated `cl` wrappers send compiles
+through it (links aren't cached). Two quirks are handled in the wrapper: sccache on Linux reads `/Tpfoo.cpp` as a path,
+so MSVC-style options are rewritten to the `-` form (an arg stays as-is when its first path component is an existing
+top-level directory), and `-Tp<file>.cpp` / `-Tc<file>.c` become the bare file so sccache sees an input. Cache lives in
+`~/.cache/sccache`; `sccache --show-stats` shows hits. Set `GBE_NO_SCCACHE=1` to bypass it. Re-run `gen-toolchain.sh`
+after changing the wrapper.

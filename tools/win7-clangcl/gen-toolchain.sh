@@ -53,6 +53,28 @@ for a in "\${args[@]}"; do
     exec clang-cl $ccflags "\${args[@]}" $libpaths /machine:$machine $vsdefaultlibs
   fi
 done
+# compiles go through sccache when it's installed (identical compiles across the steam_api variants become cache hits);
+# links above don't, sccache can't cache those anyway
+if command -v sccache >/dev/null 2>&1 && [ -z "\${GBE_NO_SCCACHE:-}" ]; then
+  # sccache on linux reads "/Tpfoo.cpp" as a path, so spell msvc options with "-" (clang-cl accepts both).
+  # an arg is a real path (left alone) when its first component is an existing top-level dir, e.g. /home/...
+  conv=()
+  for a in $ccflags "\${args[@]}"; do
+    if [[ "\$a" == /* ]]; then
+      first="\${a#/}"; first="\${first%%/*}"
+      if [[ -n "\$first" && -d "/\$first" ]]; then conv+=("\$a"); continue; fi
+      a="-\${a#/}"
+    fi
+    # premake passes sources as /Tp<file> /Tc<file>, which sccache doesn't see as an input file; when the extension
+    # already says the language, pass the bare file instead (same meaning for clang-cl)
+    case "\$a" in
+      -Tp*.cpp|-Tp*.cc|-Tp*.cxx) conv+=("\${a#-Tp}") ;;
+      -Tc*.c) conv+=("\${a#-Tc}") ;;
+      *) conv+=("\$a") ;;
+    esac
+  done
+  exec sccache clang-cl "\${conv[@]}"
+fi
 exec clang-cl $ccflags "\${args[@]}"
 EOF
 
