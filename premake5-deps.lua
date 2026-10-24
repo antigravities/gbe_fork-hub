@@ -372,6 +372,10 @@ local function cmake_build(dep_folder, arch_iden, extra_cmd_defs, c_flags_init, 
     if _OPTIONS["cmake-toolchain"] then
         toolchain_file_content = 'include(' .. _OPTIONS["cmake-toolchain"] .. ')\n\n'
     end
+    -- clang-cl cross build: per-arch toolchain via env (GBE_TOOLCHAIN_32 / GBE_TOOLCHAIN_64)
+    if os.getenv("GBE_TOOLCHAIN_" .. arch_iden) then
+        toolchain_file_content = 'include(' .. os.getenv("GBE_TOOLCHAIN_" .. arch_iden) .. ')\n\n'
+    end
     if #cflags_init_str > 0 then
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_INIT "' .. cflags_init_str .. '" )\n'
     end
@@ -570,6 +574,7 @@ end
 if _OPTIONS["build-zlib"] or _OPTIONS["all-build"] then
     local zlib_common_defs = {
         "ZLIB_BUILD_EXAMPLES=OFF",
+        "ZLIB_BUILD_TESTING=OFF", -- infcover test uses -coverage, which clang-cl can't link without the profile runtime
     }
     if _OPTIONS["32-build"] then
         cmake_build('zlib', "32", zlib_common_defs)
@@ -772,6 +777,12 @@ if _OPTIONS["build-protobuf"] or _OPTIONS["all-build"] then
         "protobuf_WITH_ZLIB=ON",
         "protobuf_FORCE_FETCH_DEPENDENCIES=ON",
     }
+    -- clang-cl cross build: use a pre-cloned abseil and never let FetchContent hit the network
+    if os.getenv("GBE_ABSL_SRC") then
+        table.insert(proto_common_defs, 'FETCHCONTENT_FULLY_DISCONNECTED=ON')
+        table.insert(proto_common_defs, 'FETCHCONTENT_SOURCE_DIR_ABSL="' .. os.getenv("GBE_ABSL_SRC") .. '"')
+        table.insert(proto_common_defs, 'protobuf_MSVC_STATIC_RUNTIME=ON')
+    end
     if os.target() == 'windows' and string.match(_ACTION, 'gmake.*') then
         table.insert(proto_common_defs, 'protobuf_MSVC_STATIC_RUNTIME=ON')
     end
@@ -913,12 +924,21 @@ if _OPTIONS["build-sdl"] or _OPTIONS["all-build"] then
         "SDL_TRAY=OFF",
         "SDL_UNIX_CONSOLE_BUILD=ON",
     }
+    -- clang-cl cross build targeting win7: the sdk only declares CO_MTA_USAGE_COOKIE for win8+,
+    -- SDL resolves CoIncrementMTAUsage at runtime anyway so just provide the type
+    local sdl_fixes = nil
+    if os.getenv("GBE_TOOLCHAIN_64") then
+        sdl_fixes = { '/DCO_MTA_USAGE_COOKIE=HANDLE' }
+        -- SDL's test programs try to link a unix-style 'm' lib, and we don't need them anyway
+        table.insert(sdl_common_defs, "SDL_TESTS=OFF")
+        table.insert(sdl_common_defs, "SDL_EXAMPLES=OFF")
+    end
 
     if _OPTIONS["32-build"] then
-        cmake_build('sdl', "32", sdl_common_defs)
+        cmake_build('sdl', "32", sdl_common_defs, sdl_fixes)
     end
     if _OPTIONS["64-build"] then
-        cmake_build('sdl', "64", sdl_common_defs)
+        cmake_build('sdl', "64", sdl_common_defs, sdl_fixes)
     end
     if _OPTIONS["arm-build"] then
         cmake_build('sdl', "arm", sdl_common_defs)

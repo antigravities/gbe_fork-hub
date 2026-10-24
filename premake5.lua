@@ -447,7 +447,8 @@ local common_link_win = {
     "Dbghelp"  .. static_postfix,
     "ntdll"    .. static_postfix,
     -- gamepad
-    "Xinput"   .. static_postfix,
+    -- clang-cl win7 build: Xinput.lib binds to XINPUT1_4.dll (win8+), XInput9_1_0.dll ships with win7
+    (os.getenv("GBE_WIN7_XINPUT") and "Xinput9_1_0" or "Xinput") .. static_postfix,
     -- imgui / overlay
     "Gdi32"    .. static_postfix,
     "Dwmapi"   .. static_postfix,

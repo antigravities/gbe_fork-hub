@@ -80,7 +80,12 @@ void __stdcall VirtualFreeWrapper(
 )
 {
     // https://stackoverflow.com/a/2805560
+#if defined(__clang__)
+    // clang can't paste __FUNCTION__/__FUNCDNAME__ inside #pragma comment, so spell out what msvc would produce
+    #pragma comment(linker, "/EXPORT:VirtualFreeWrapper=?VirtualFreeWrapper@@YGXPAX0000000000@Z")
+#else
     #pragma comment(linker, "/EXPORT:" __FUNCTION__ "=" __FUNCDNAME__)
+#endif
 }
 #endif // __WINDOWS_32__
 
