@@ -207,7 +207,7 @@ COMDLG32, WS2_32, IPHLPAPI, WINMM, bcrypt, dbghelp, dwmapi, dxgi, ntdll, SETUPAP
   SetThreadDescription, GetCurrentThreadStackLimits, SetDefaultDllDirectories/AddDllDirectory, VirtualAlloc2, ...).
   In the 2026-10-24 build there were 336 unique imports and none of them were win8+.
 
-The builds have NOT been tested on real Windows 7 by the agent; the human tests them.
+The agent can't run windows binaries; the human tests on real Windows 7. Results and per-game setup notes are in `TESTED_GAMES.md`.
 
 ## 10. Package
 
