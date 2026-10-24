@@ -41,8 +41,33 @@ The same three files should be the starting point. gbe_fork's own docs say the `
 ("bypass initial/basic checks"), so some games may still fail. If one does, build the debug variant
 (`build-emu.sh x86 lib_steam_old_debug_x86`); it writes `STEAM_OLD_LOG_*.log` next to `Steam.dll`.
 
-## Steamworks games (`steam_api.dll` / `steam_api64.dll`)
+## Hotline Miami (32-bit, steamworks `steam_api.dll`) — works
 
-Not tested yet. Standard gbe_fork usage applies: replace the game's `steam_api.dll` with
-`release/regular/x86/steam_api.dll` (32-bit games) or `steam_api64.dll` with `release/regular/x64/steam_api64.dll`
-(64-bit games), and add `steam_settings/steam_appid.txt` next to it.
+Tested by antigravities on Windows 7, 2026-10-24. Also confirms `generate_interfaces_x86.exe` from this build runs on win7.
+
+The folder ships `steam_api.dll`, `Steam.dll`, `steamclient.dll` and `Steamworks.dll` (GameMaker's steam wrapper,
+Dec 2012). Only `steam_api.dll` is replaced:
+
+1. back up the original `steam_api.dll`
+2. run `release/tools/generate_interfaces/generate_interfaces_x86.exe <original steam_api.dll>` (or drag the dll
+   onto the exe); it writes `steam_interfaces.txt`
+3. replace `steam_api.dll` with `release/regular/x86/steam_api.dll`
+4. `steam_settings/steam_interfaces.txt` (from step 2) and `steam_settings/steam_appid.txt` (appid) next to it
+5. leave `Steamworks.dll`, `Steam.dll` and `steamclient.dll` alone
+
+Without `steam_interfaces.txt` the game crashes right after its setup window, in `Steamworks.dll`, with exception
+`0xc0000409` (stack buffer overrun). The emu hands out the newest interface versions, the 2012 SDK code calls them
+with the old vtable layout, and the stack gets corrupted. **Always generate `steam_interfaces.txt` from the original
+dll** (gbe_fork's docs say the same).
+
+The machine also needed redistributables Steam normally installs on first launch (unrelated to the emu):
+- `msvcr100.dll`: Visual C++ 2010 redistributable, **x86** for 32-bit games
+- `xinput1_3.dll`: DirectX End-User Runtime (June 2010)
+
+Check the game folder for `_CommonRedist/` or `installscript.vdf` to see what a game expects.
+
+## General steamworks setup
+
+Replace the game's `steam_api.dll` with `release/regular/x86/steam_api.dll` (32-bit) or `steam_api64.dll` with
+`release/regular/x64/steam_api64.dll` (64-bit), generate `steam_interfaces.txt` from the original dll, and put it plus
+`steam_appid.txt` in `steam_settings/` next to the dll. A 64-bit game hasn't been tested yet.
