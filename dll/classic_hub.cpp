@@ -1,0 +1,145 @@
+/* classic-steam-hub bridge, see dll/classic_hub.h */
+
+#include "dll/classic_hub.h"
+#include "dll/common_includes.h"
+
+#include <curl/curl.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <mutex>
+#include <thread>
+
+namespace classic_hub {
+
+namespace {
+
+struct Event {
+    std::string path; // relative to the hub url, e.g. /api/achievements/480/ACH_WIN_ONE_GAME
+};
+
+std::mutex queue_mutex{};
+std::condition_variable queue_cv{};
+std::deque<Event> queue{};
+bool worker_started = false;
+
+std::string env(const char *name)
+{
+    const char *v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+const std::string &hub_url()
+{
+    static const std::string url = [] {
+        auto u = env("GBE_CLASSIC_HUB_URL");
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        return u;
+    }();
+    return url;
+}
+
+const std::string &hub_key()
+{
+    static const std::string key = env("GBE_CLASSIC_HUB_KEY");
+    return key;
+}
+
+std::string url_encode(const std::string &s)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+size_t discard_body(char *, size_t size, size_t nmemb, void *)
+{
+    return size * nmemb;
+}
+
+// POST with an empty body; returns the http status (0 on connection failure)
+long post(const std::string &path)
+{
+    CURL *c = curl_easy_init();
+    if (!c) return 0;
+
+    const std::string url = hub_url() + path;
+    const std::string key_header = "X-Hub-Key: " + hub_key();
+    struct curl_slist *headers = curl_slist_append(nullptr, key_header.c_str());
+
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_POST, 1L);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, "");
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, 0L);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "*"); // the hub is on the LAN
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, discard_body);
+
+    long status = 0;
+    if (curl_easy_perform(c) == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(c);
+    return status;
+}
+
+void worker()
+{
+    curl_global_init(CURL_GLOBAL_ALL); // refcounted, fine if the emu's networking already did it
+
+    while (true) {
+        Event ev{};
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex);
+            queue_cv.wait(lock, [] { return !queue.empty(); });
+            ev = queue.front();
+            queue.pop_front();
+        }
+
+        // a few retries with backoff for when the hub is restarting or the network blips;
+        // 4xx (bad key, unknown app) won't get better by retrying
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            long status = post(ev.path);
+            PRINT_DEBUG("classic hub POST %s -> %li", ev.path.c_str(), status);
+            if (status >= 200 && status < 500) break;
+            std::this_thread::sleep_for(std::chrono::seconds(2 << attempt));
+        }
+    }
+}
+
+void enqueue(std::string path)
+{
+    if (hub_url().empty() || hub_key().empty()) return;
+
+    std::lock_guard<std::mutex> lock(queue_mutex);
+    if (!worker_started) {
+        worker_started = true;
+        std::thread(worker).detach();
+    }
+    queue.push_back(Event{ std::move(path) });
+    queue_cv.notify_one();
+}
+
+} // namespace
+
+void achievement_unlocked(uint32_t appid, const std::string &name)
+{
+    enqueue("/api/achievements/" + std::to_string(appid) + "/" + url_encode(name));
+}
+
+} // namespace classic_hub

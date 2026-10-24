@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_user_stats.h"
+#include "dll/classic_hub.h"
 #include <random>
 
 
@@ -226,6 +227,8 @@ Steam_User_Stats::InternalSetResult<bool> Steam_User_Stats::set_achievement_inte
 
             overlay->AddAchievementNotification(internal_name, user_achievements[internal_name], false);
 
+            // win7 classic box: mirror the unlock to the real account through the hub (no-op unless launched by it)
+            classic_hub::achievement_unlocked(settings->get_local_game_id().AppID(), internal_name);
         }
     } catch (...) {}
 

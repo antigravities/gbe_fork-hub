@@ -255,3 +255,12 @@ Conflicts are most likely in `premake5-deps.lua` (dep defs change often). After 
 (`--all-ext`), check the protobuf version in `third-party/deps/common/protobuf/SOURCE.txt` and the abseil version
 it pins (`build/deps/win/clangcl/protobuf/cmake/dependencies.cmake`, `abseil-cpp-version`), and update the abseil
 checkout to match before rebuilding.
+
+## classic-steam-hub bridge
+
+`dll/classic_hub.cpp` (+ `dll/dll/classic_hub.h`) forwards newly earned achievements to
+[classic-steam-hub](https://github.com/assistedbyemdash/classic-steam-hub), which sets them on the real Steam account.
+It is only active when the environment has `GBE_CLASSIC_HUB_URL` and `GBE_CLASSIC_HUB_KEY` (the classic launcher sets
+them); otherwise it does nothing. Hook point: `Steam_User_Stats::set_achievement_internal`, right where gbe marks an
+achievement earned for the first time. Requests go out from a detached worker thread via the emu's libcurl, 5 tries with
+backoff on connection errors / 5xx, so the game never blocks on the network.
