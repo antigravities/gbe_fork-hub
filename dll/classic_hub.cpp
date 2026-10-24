@@ -68,6 +68,44 @@ size_t discard_body(char *, size_t size, size_t nmemb, void *)
     return size * nmemb;
 }
 
+size_t collect_body(char *data, size_t size, size_t nmemb, void *userp)
+{
+    static_cast<std::string *>(userp)->append(data, size * nmemb);
+    return size * nmemb;
+}
+
+// POST a json body and read the response; returns the http status (0 on connection failure)
+long post_json(const std::string &path, const std::string &json_body, std::string &response, long timeout_secs)
+{
+    CURL *c = curl_easy_init();
+    if (!c) return 0;
+
+    const std::string url = hub_url() + path;
+    const std::string key_header = "X-Hub-Key: " + hub_key();
+    struct curl_slist *headers = curl_slist_append(nullptr, key_header.c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_POST, 1L);
+    curl_easy_setopt(c, CURLOPT_POSTFIELDS, json_body.c_str());
+    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)json_body.size());
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_secs);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect_body);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &response);
+
+    long status = 0;
+    if (curl_easy_perform(c) == CURLE_OK) {
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(c);
+    return status;
+}
+
 // POST with an empty body; returns the http status (0 on connection failure)
 long post(const std::string &path)
 {
@@ -129,6 +167,7 @@ void enqueue(std::string path)
     std::lock_guard<std::mutex> lock(queue_mutex);
     if (!worker_started) {
         worker_started = true;
+        curl_global_init(CURL_GLOBAL_ALL);
         std::thread(worker).detach();
     }
     queue.push_back(Event{ std::move(path) });
@@ -140,6 +179,25 @@ void enqueue(std::string path)
 void achievement_unlocked(uint32_t appid, const std::string &name)
 {
     enqueue("/api/achievements/" + std::to_string(appid) + "/" + url_encode(name));
+}
+
+bool active()
+{
+    return !hub_url().empty() && !hub_key().empty();
+}
+
+void post_async(const std::string &path, const std::string &json_body,
+                std::function<void(bool ok, long status, const std::string &body)> done)
+{
+    static std::once_flag curl_init{};
+    std::call_once(curl_init, [] { curl_global_init(CURL_GLOBAL_ALL); });
+
+    std::thread([path, json_body, done] {
+        std::string body{};
+        long status = post_json(path, json_body, body, 15);
+        PRINT_DEBUG("classic hub POST %s -> %li", path.c_str(), status);
+        done(status >= 200 && status < 300, status, body);
+    }).detach();
 }
 
 } // namespace classic_hub

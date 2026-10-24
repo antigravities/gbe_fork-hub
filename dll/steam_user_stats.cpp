@@ -128,6 +128,11 @@ Steam_User_Stats::Steam_User_Stats(Settings *settings, class Networking *network
 
 Steam_User_Stats::~Steam_User_Stats()
 {
+    {
+        // hub replies may still be in flight on background threads; tell them we're gone
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false;
+    }
     if (!settings->disable_sharing_stats_with_gameserver) {
         this->network->rmCallback(CALLBACK_ID_GAMESERVER_STATS, settings->get_local_steam_id(), &Steam_User_Stats::steam_user_stats_network_stats, this);
     }

@@ -34,6 +34,10 @@ struct Steam_Leaderboard {
     ELeaderboardDisplayType display_type = k_ELeaderboardDisplayTypeNone;
     std::vector<Steam_Leaderboard_Entry> entries{};
 
+    // classic hub: the real steam leaderboard behind this one (0 = none / hub not used), and its real entry count
+    int hub_id = 0;
+    int hub_entry_count = -1;
+
     Steam_Leaderboard_Entry* find_recent_entry(const CSteamID &steamid) const;
     void remove_entries(const CSteamID &steamid);
 
@@ -115,6 +119,20 @@ private:
     std::map<std::string, UserAchievementStored_t> store_stats_trigger{};
 
     GameServerStats_Messages::AllStats pending_server_updates{};
+
+    // classic hub: downloaded real leaderboard rows, keyed by the entries handle we gave the game
+    struct Hub_Leaderboard_Row {
+        CSteamID steam_id{};
+        int rank{};
+        int32 score{};
+        std::vector<int32> details{};
+    };
+    std::map<SteamLeaderboardEntries_t, std::vector<Hub_Leaderboard_Row>> hub_downloads{};
+    SteamLeaderboardEntries_t next_hub_download = 0x40000000; // well above any local leaderboard handle
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+    bool hub_find_leaderboard(const std::string &name, bool create, ELeaderboardSortMethod sort, ELeaderboardDisplayType display, SteamAPICall_t api);
+    void local_find_leaderboard(const std::string &name, LeaderboardFindResult_t &data);
+    void hub_download_entries(SteamLeaderboard_t board_handle, const nlohmann::json &req, SteamAPICall_t api);
 
     std::map<uint64, Pending_User_Stats_Request> pending_user_stats_requests;
     std::map<uint64, Steam_User_Stats_Data> received_user_stats_data;

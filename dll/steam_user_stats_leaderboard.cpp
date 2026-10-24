@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_user_stats.h"
+#include "dll/classic_hub.h"
 #include <random>
 
 
@@ -273,6 +274,139 @@ void Steam_User_Stats::steam_user_stats_network_leaderboards(void *object, Commo
 
 
 
+// --- classic hub: real steam leaderboards, on demand ---
+// When the game was started by the classic launcher, find/download/upload are answered from the real steam
+// leaderboards through classic-steam-hub. The call result is reserved up front and filled in when the hub replies,
+// so the game waits exactly like it would on real steam. If the hub can't be reached we fall back to the local
+// (gbe) leaderboard so the game never hangs.
+
+void Steam_User_Stats::local_find_leaderboard(const std::string &name, LeaderboardFindResult_t &data)
+{
+    const auto &settings_Leaderboards = settings->getLeaderboards();
+    auto it = std::find_if(settings_Leaderboards.begin(), settings_Leaderboards.end(), [&name](const std::pair<const std::string, Leaderboard_config> &item){
+        return common_helpers::str_cmp_insensitive(item.first, name);
+    });
+    unsigned int handle = 0;
+    if (settings_Leaderboards.end() != it) {
+        handle = cache_leaderboard_ifneeded(name, it->second.sort_method, it->second.display_type);
+    } else if (!settings->disable_leaderboards_create_unknown) {
+        handle = cache_leaderboard_ifneeded(name, k_ELeaderboardSortMethodDescending, k_ELeaderboardDisplayTypeNumeric);
+    } else {
+        handle = find_cached_leaderboard(name);
+    }
+    data.m_hSteamLeaderboard = handle;
+    data.m_bLeaderboardFound = !!handle;
+}
+
+bool Steam_User_Stats::hub_find_leaderboard(const std::string &name, bool create, ELeaderboardSortMethod sort, ELeaderboardDisplayType display, SteamAPICall_t api)
+{
+    if (!classic_hub::active()) return false;
+
+    nlohmann::json req{ {"name", name}, {"create", create}, {"sortMethod", (int)sort}, {"displayType", (int)display} };
+    auto appid = settings->get_local_game_id().AppID();
+    auto alive = hub_alive;
+    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/find", req.dump(),
+        [this, alive, name, create, sort, display, api](bool ok, long status, const std::string &body) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            LeaderboardFindResult_t data{};
+            bool answered = false;
+            if (ok) {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    answered = true;
+                    if (j.value("found", false)) {
+                        auto real_sort = (ELeaderboardSortMethod)j.value("sortMethod", (int)sort);
+                        auto real_display = (ELeaderboardDisplayType)j.value("displayType", (int)display);
+                        unsigned int handle = cache_leaderboard_ifneeded(name, real_sort, real_display);
+                        auto &board = cached_leaderboards[handle - 1];
+                        board.sort_method = real_sort;
+                        board.display_type = real_display;
+                        board.hub_id = j.value("id", 0);
+                        board.hub_entry_count = j.value("entryCount", 0);
+                        data.m_hSteamLeaderboard = handle;
+                        data.m_bLeaderboardFound = 1;
+                        PRINT_DEBUG("classic hub: leaderboard '%s' -> real id %i, %i entries", name.c_str(), board.hub_id, board.hub_entry_count);
+                    } else {
+                        data.m_hSteamLeaderboard = 0;
+                        data.m_bLeaderboardFound = 0;
+                    }
+                } catch (...) {
+                    answered = false;
+                }
+            }
+            if (!answered) {
+                // hub unreachable / broken reply: behave like stock gbe
+                PRINT_DEBUG("classic hub: find '%s' failed (%li), using local leaderboard", name.c_str(), status);
+                if (create) {
+                    data.m_hSteamLeaderboard = cache_leaderboard_ifneeded(name, sort, display);
+                    data.m_bLeaderboardFound = 1;
+                } else {
+                    local_find_leaderboard(name, data);
+                }
+            }
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data), 0.0);
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+        });
+    return true;
+}
+
+void Steam_User_Stats::hub_download_entries(SteamLeaderboard_t board_handle, const nlohmann::json &req, SteamAPICall_t api)
+{
+    const auto &board = cached_leaderboards[static_cast<unsigned>(board_handle - 1)];
+    auto appid = settings->get_local_game_id().AppID();
+    auto alive = hub_alive;
+    auto local_id = settings->get_local_steam_id();
+    int request = req.value("request", 0);
+    int range = req.value("end", 0) - req.value("start", 0) + 1;
+
+    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/entries", req.dump(),
+        [this, alive, api, board_handle, local_id, request, range](bool ok, long status, const std::string &body) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            if (board_handle > cached_leaderboards.size()) return;
+            auto &board = cached_leaderboards[static_cast<unsigned>(board_handle - 1)];
+
+            LeaderboardScoresDownloaded_t data{};
+            data.m_hSteamLeaderboard = board_handle;
+            bool answered = false;
+            if (ok) {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    std::vector<Hub_Leaderboard_Row> rows{};
+                    for (const auto &e : j.at("entries")) {
+                        Hub_Leaderboard_Row row{};
+                        // our own row comes back with the real account's id; the game only knows the emu's
+                        row.steam_id = e.value("isMe", false) ? local_id : CSteamID((uint64)e.value("steamId", (uint64)0));
+                        row.rank = e.value("rank", 0);
+                        row.score = e.value("score", 0);
+                        if (e.contains("details")) for (const auto &d : e["details"]) row.details.push_back(d.get<int32>());
+                        rows.push_back(row);
+                    }
+                    board.hub_entry_count = j.value("entryCount", board.hub_entry_count);
+                    auto handle = next_hub_download++;
+                    data.m_hSteamLeaderboardEntries = handle;
+                    data.m_cEntryCount = (int)rows.size();
+                    hub_downloads[handle] = std::move(rows);
+                    answered = true;
+                } catch (...) {
+                    answered = false;
+                }
+            }
+            if (!answered) {
+                // same as stock gbe: hand out the local entries
+                PRINT_DEBUG("classic hub: entries download failed (%li), using local leaderboard", status);
+                int count = (int)board.entries.size();
+                if (request != k_ELeaderboardDataRequestFriends && request != k_ELeaderboardDataRequestUsers && range >= 0 && range < count) count = range;
+                data.m_hSteamLeaderboardEntries = board_handle;
+                data.m_cEntryCount = count;
+            }
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data), 0.0);
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+        });
+}
+
 // Leaderboard functions
 
 // asks the Steam back-end for a leaderboard by name, and will create it if it's not yet
@@ -289,6 +423,11 @@ SteamAPICall_t Steam_User_Stats::FindOrCreateLeaderboard( const char *pchLeaderb
         auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
         callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
         return ret;
+    }
+
+    if (classic_hub::active()) {
+        auto api = callback_results->reserveCallResult();
+        if (hub_find_leaderboard(pchLeaderboardName, true, eLeaderboardSortMethod, eLeaderboardDisplayType, api)) return api;
     }
 
     unsigned int board_handle = cache_leaderboard_ifneeded(pchLeaderboardName, eLeaderboardSortMethod, eLeaderboardDisplayType);
@@ -320,6 +459,12 @@ SteamAPICall_t Steam_User_Stats::FindLeaderboard( const char *pchLeaderboardName
     }
 
     std::string board_name(pchLeaderboardName);
+    if (classic_hub::active()) {
+        // ask steam whether it really exists; the sort/display passed here are only used if we end up local
+        auto api = callback_results->reserveCallResult();
+        if (hub_find_leaderboard(board_name, false, k_ELeaderboardSortMethodDescending, k_ELeaderboardDisplayTypeNumeric, api)) return api;
+    }
+
     const auto &settings_Leaderboards = settings->getLeaderboards();
     auto it = std::find_if(settings_Leaderboards.begin(), settings_Leaderboards.end(), [&board_name](const std::pair<const std::string, Leaderboard_config> &item){
         return common_helpers::str_cmp_insensitive(item.first, board_name);
@@ -360,7 +505,9 @@ int Steam_User_Stats::GetLeaderboardEntryCount( SteamLeaderboard_t hSteamLeaderb
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (hSteamLeaderboard > cached_leaderboards.size() || hSteamLeaderboard <= 0) return 0;
 
-    return (int)cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)].entries.size();
+    const auto &board = cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)];
+    if (board.hub_id && board.hub_entry_count >= 0) return board.hub_entry_count;
+    return (int)board.entries.size();
 }
 
 
@@ -401,6 +548,13 @@ SteamAPICall_t Steam_User_Stats::DownloadLeaderboardEntries( SteamLeaderboard_t 
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (hSteamLeaderboard > cached_leaderboards.size() || hSteamLeaderboard <= 0) return k_uAPICallInvalid; //might return callresult even if hSteamLeaderboard is invalid
 
+    if (classic_hub::active() && cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)].hub_id) {
+        nlohmann::json req{ {"request", (int)eLeaderboardDataRequest}, {"start", nRangeStart}, {"end", nRangeEnd} };
+        auto api = callback_results->reserveCallResult();
+        hub_download_entries(hSteamLeaderboard, req, api);
+        return api;
+    }
+
     int entries_count = (int)cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)].entries.size();
     // https://partner.steamgames.com/doc/api/ISteamUserStats#ELeaderboardDataRequest
     if (eLeaderboardDataRequest != k_ELeaderboardDataRequestFriends) {
@@ -431,6 +585,21 @@ SteamAPICall_t Steam_User_Stats::DownloadLeaderboardEntriesForUsers( SteamLeader
     if (hSteamLeaderboard > cached_leaderboards.size() || hSteamLeaderboard <= 0) return k_uAPICallInvalid; //might return callresult even if hSteamLeaderboard is invalid
 
     auto& board = cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)];
+
+    if (classic_hub::active() && board.hub_id && prgUsers && cUsers > 0 && cUsers <= 100) {
+        // our own (emu) steamid means "me" on the real account
+        nlohmann::json users = nlohmann::json::array();
+        bool me = false;
+        for (int i = 0; i < cUsers; ++i) {
+            if (prgUsers[i] == settings->get_local_steam_id()) me = true;
+            else users.push_back(prgUsers[i].ConvertToUint64());
+        }
+        nlohmann::json req{ {"request", (int)k_ELeaderboardDataRequestUsers}, {"start", 0}, {"end", 0}, {"users", users}, {"me", me} };
+        auto api = callback_results->reserveCallResult();
+        hub_download_entries(hSteamLeaderboard, req, api);
+        return api;
+    }
+
     bool ok = true;
     int total_count = 0;
     if (prgUsers && cUsers > 0) {
@@ -479,6 +648,27 @@ bool Steam_User_Stats::GetDownloadedLeaderboardEntry( SteamLeaderboardEntries_t 
 {
     PRINT_DEBUG("[%i] (%i) %llu %p %p", index, cDetailsMax, hSteamLeaderboardEntries, pLeaderboardEntry, pDetails);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+
+    auto hub_rows = hub_downloads.find(hSteamLeaderboardEntries);
+    if (hub_rows != hub_downloads.end()) {
+        const auto &rows = hub_rows->second;
+        if (index < 0 || static_cast<size_t>(index) >= rows.size()) return false;
+        const auto &row = rows[index];
+        if (pLeaderboardEntry) {
+            LeaderboardEntry_t entry{};
+            entry.m_steamIDUser = row.steam_id;
+            entry.m_nGlobalRank = row.rank;
+            entry.m_nScore = row.score;
+            entry.m_cDetails = (int)row.details.size();
+            entry.m_hUGC = k_UGCHandleInvalid;
+            *pLeaderboardEntry = entry;
+        }
+        if (pDetails && cDetailsMax > 0) {
+            for (unsigned i = 0; i < row.details.size() && i < static_cast<unsigned>(cDetailsMax); ++i) pDetails[i] = row.details[i];
+        }
+        return true;
+    }
+
     if (hSteamLeaderboardEntries > cached_leaderboards.size() || hSteamLeaderboardEntries <= 0) return false;
     
     const auto &board = cached_leaderboards[static_cast<unsigned>(hSteamLeaderboardEntries - 1)];
@@ -576,6 +766,42 @@ SteamAPICall_t Steam_User_Stats::UploadLeaderboardScore( SteamLeaderboard_t hSte
     data.m_bScoreChanged = score_updated;
     data.m_nGlobalRankNew = new_rank;
     data.m_nGlobalRankPrevious = current_rank;
+
+    if (classic_hub::active() && board.hub_id) {
+        // the local copy above is kept as the offline fallback; the real answer comes from steam
+        nlohmann::json details = nlohmann::json::array();
+        if (pScoreDetails && cScoreDetailsCount > 0) {
+            for (int i = 0; i < cScoreDetailsCount; ++i) details.push_back(pScoreDetails[i]);
+        }
+        nlohmann::json req{ {"method", (int)eLeaderboardUploadScoreMethod}, {"score", nScore}, {"details", details} };
+        auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        auto appid = settings->get_local_game_id().AppID();
+        classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/score", req.dump(),
+            [this, alive, api, data, hSteamLeaderboard](bool ok, long status, const std::string &body) mutable {
+                std::lock_guard<std::recursive_mutex> lock(global_mutex);
+                if (!*alive) return;
+                if (ok) {
+                    try {
+                        auto j = nlohmann::json::parse(body);
+                        if (j.value("success", false)) {
+                            data.m_bScoreChanged = j.value("scoreChanged", false);
+                            data.m_nGlobalRankNew = j.value("rankNew", 0);
+                            data.m_nGlobalRankPrevious = j.value("rankPrevious", 0);
+                            int count = j.value("entryCount", -1);
+                            if (count >= 0 && hSteamLeaderboard <= cached_leaderboards.size())
+                                cached_leaderboards[static_cast<unsigned>(hSteamLeaderboard - 1)].hub_entry_count = count;
+                        }
+                    } catch (...) {}
+                } else {
+                    PRINT_DEBUG("classic hub: score upload failed (%li), reporting the local result", status);
+                }
+                callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data), 0.0);
+                callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.0);
+            });
+        return api;
+    }
+
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), 0.1); // TODO is this timing ok?
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.1);
     return ret;
