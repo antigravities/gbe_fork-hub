@@ -66,8 +66,29 @@ The machine also needed redistributables Steam normally installs on first launch
 
 Check the game folder for `_CommonRedist/` or `installscript.vdf` to see what a game expects.
 
+## Cuphead (64-bit, Unity, `steam_api64.dll`) — works
+
+Tested by antigravities on Windows 7, 2026-10-24. First confirmed 64-bit game, so the x64 build works on win7.
+
+Same steps as Hotline Miami but with the x64 files: `generate_interfaces_x64.exe` on the original
+`steam_api64.dll`, replace it in place (it lives under `Cuphead_Data/Plugins/`) with
+`release/regular/x64/steam_api64.dll`, and put `steam_settings/` next to that dll.
+
+Gotcha: the intro movie loops forever. The emu reports **all DLCs as owned by default** (`unlock_all=1`), so the game
+tries to load DLC content that isn't installed. Fix with `steam_settings/configs.app.ini`:
+
+```ini
+[app::dlcs]
+unlock_all=0
+# list DLCs you actually own as appid=name, e.g.
+# 1117850=The Delicious Last Course
+```
+
+This applies to any game that has DLC you don't have installed. See `post_build/steam_settings.EXAMPLE/configs.app.EXAMPLE.ini`.
+
 ## General steamworks setup
 
 Replace the game's `steam_api.dll` with `release/regular/x86/steam_api.dll` (32-bit) or `steam_api64.dll` with
 `release/regular/x64/steam_api64.dll` (64-bit), generate `steam_interfaces.txt` from the original dll, and put it plus
-`steam_appid.txt` in `steam_settings/` next to the dll. A 64-bit game hasn't been tested yet.
+`steam_appid.txt` in `steam_settings/` next to the dll.
+If the game has DLC you don't own, set `unlock_all=0` (see Cuphead).
