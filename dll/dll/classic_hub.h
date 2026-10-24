@@ -21,6 +21,12 @@ void achievement_unlocked(uint32_t appid, const std::string &name);
 // true when the game was started by the classic launcher (hub url + key in the environment)
 bool active();
 
+// the real steam account's persona, passed in by the launcher; empty / 0 when not available.
+// used instead of gbe's configured account name / steamid / avatar.
+std::string persona_name();
+uint64_t persona_steamid();
+std::string persona_avatar_path(); // local image file (jpg) the launcher downloaded from the hub
+
 // POSTs json to the hub on a background thread, then calls done(ok, http_status, response_body) on that thread.
 // ok means a 2xx came back. Callers must lock whatever they touch inside done.
 void post_async(const std::string &path, const std::string &json_body,

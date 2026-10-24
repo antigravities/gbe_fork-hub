@@ -27,10 +27,23 @@ std::condition_variable queue_cv{};
 std::deque<Event> queue{};
 bool worker_started = false;
 
+// UTF-8 value of an environment variable. On windows read the wide variable: the launcher sets them as unicode and
+// persona names can have any characters, which the ANSI getenv would mangle.
 std::string env(const char *name)
 {
+#if defined(__WINDOWS__) || defined(_WIN32)
+    std::wstring wname(name, name + strlen(name));
+    const wchar_t *v = _wgetenv(wname.c_str());
+    if (!v || !*v) return std::string();
+    int len = WideCharToMultiByte(CP_UTF8, 0, v, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return std::string();
+    std::string out((size_t)len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, v, -1, &out[0], len, nullptr, nullptr);
+    return out;
+#else
     const char *v = std::getenv(name);
     return v ? std::string(v) : std::string();
+#endif
 }
 
 const std::string &hub_url()
@@ -186,6 +199,23 @@ void achievement_unlocked(uint32_t appid, const std::string &name)
 bool active()
 {
     return !hub_url().empty() && !hub_key().empty();
+}
+
+std::string persona_name()
+{
+    return active() ? env("GBE_CLASSIC_PERSONA_NAME") : std::string();
+}
+
+uint64_t persona_steamid()
+{
+    if (!active()) return 0;
+    auto s = env("GBE_CLASSIC_STEAMID");
+    return s.empty() ? 0 : (uint64_t)std::strtoull(s.c_str(), nullptr, 10);
+}
+
+std::string persona_avatar_path()
+{
+    return active() ? env("GBE_CLASSIC_AVATAR") : std::string();
 }
 
 void post_async(const std::string &path, const std::string &json_body,

@@ -82,8 +82,16 @@ struct Avatar_Numbers Steam_Friends::add_friend_avatars(CSteamID id)
         std::string file_path{};
         unsigned long long file_size{};
 
+        // classic launcher: the real steam avatar wins
+        auto real_avatar = classic_hub::persona_avatar_path();
+        if (!real_avatar.empty()) {
+            file_path = real_avatar;
+            file_size = file_size_(file_path);
+        }
+
         // try local location first, then try global location
         for (const auto &settings_path : { Local_Storage::get_game_settings_path(), local_storage->get_global_settings_path() }) {
+            if (file_size) break;
             for (const auto &file_name : avatar_icons) {
                 file_path = settings_path + file_name;
                 file_size = file_size_(file_path);

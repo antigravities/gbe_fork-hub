@@ -21,6 +21,7 @@
 #include "simpleini/SimpleIni.h"
 
 #include "dll/settings_parser.h"
+#include "dll/classic_hub.h"
 #include "dll/settings_parser_ufs.h"
 #include "dll/base64.h"
 
@@ -1757,6 +1758,8 @@ static void parse_simple_features(class Settings *settings_client, class Setting
 
     settings_client->disable_account_avatar = !ini.GetBoolValue("main::general", "enable_account_avatar", !settings_client->disable_account_avatar);
     settings_server->disable_account_avatar = !ini.GetBoolValue("main::general", "enable_account_avatar", !settings_server->disable_account_avatar);
+    // classic launcher handed us the real avatar: turn avatars on so the game can show it
+    if (!classic_hub::persona_avatar_path().empty()) settings_client->disable_account_avatar = false;
 
     settings_client->enable_voice_chat = ini.GetBoolValue("main::general", "enable_voice_chat", settings_client->enable_voice_chat);
     settings_server->enable_voice_chat = ini.GetBoolValue("main::general", "enable_voice_chat", settings_server->enable_voice_chat);
@@ -2162,6 +2165,15 @@ uint32 create_localstorage_settings(Settings **settings_client_out, Settings **s
     std::string name(parse_account_name(local_storage));
     // Steam ID
     CSteamID user_id = parse_user_steam_id(local_storage);
+
+    // classic launcher: be the real steam account (name + id) instead of gbe's configured/generated one
+    if (classic_hub::active()) {
+        auto real_name = classic_hub::persona_name();
+        if (!real_name.empty()) name = real_name;
+        CSteamID real_id((uint64)classic_hub::persona_steamid());
+        if (real_id.IsValid() && real_id.BIndividualAccount()) user_id = real_id;
+        PRINT_DEBUG("classic hub persona: '%s' %llu", name.c_str(), user_id.ConvertToUint64());
+    }
     
     // Alt Steam ID for savegame system
     CSteamID alt_steamid = parse_alt_steam_id(local_storage);
