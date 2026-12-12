@@ -105,6 +105,11 @@ class Auth_Manager {
     std::vector<struct Auth_Data> inbound{};
     std::vector<struct Auth_Data> outbound{};
 
+    // classic hub: web api tickets come from the real account (gbe handle -> the hub's id, for cancel)
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+    std::map<uint32, uint32> hub_webapi_tickets{};
+    bool hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity);
+
     void launch_callback(CSteamID id, EAuthSessionResponse resp, double delay=0);
     void launch_callback_gs_steam2(CSteamID steam_id, uint32_t user_id, bool approved);
     void launch_callback_gs(CSteamID id, bool approved);

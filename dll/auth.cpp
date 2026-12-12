@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/auth.h"
+#include "dll/classic_hub.h"
 
 // this should be at least as long as SteamGameServer logon time
 #define STEAM_TICKET_PROCESS_TIME 0.15
@@ -681,6 +682,7 @@ Auth_Manager::Auth_Manager(class Settings *settings, class Networking *network, 
 
 Auth_Manager::~Auth_Manager()
 {
+    *hub_alive = false; // ticket requests still in flight must not touch us
     this->network->rmCallback(CALLBACK_ID_AUTH_TICKET, settings->get_local_steam_id(), &Auth_Manager::ticket_callback, this);
     this->network->rmCallback(CALLBACK_ID_USER_STATUS, settings->get_local_steam_id(), &Auth_Manager::ticket_callback, this);
 }
@@ -872,10 +874,63 @@ HAuthTicket Auth_Manager::getWebApiTicket( const char* pchIdentity )
     data.m_cubTicket = (int)cbTicket;
     data.m_hAuthTicket = (HAuthTicket)ticket_data.number;
     data.m_eResult = EResult::k_EResultOK;
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
     outbound.push_back(ticket_data);
+    // started by the classic launcher: the real ticket comes from the hub, the callback fires when it's here
+    if (hub_webapi_ticket(data.m_hAuthTicket, pchIdentity)) return data.m_hAuthTicket;
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
 
     return data.m_hAuthTicket;
+}
+
+// asks the hub for a real GetAuthTicketForWebApi ticket of the steam account, so game backends that check it with
+// steam (Icy Tower's dailies and replays) accept it. If the hub can't make one, the game gets a failed callback
+// instead of gbe's made-up ticket, which those backends would reject anyway.
+bool Auth_Manager::hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity)
+{
+    if (!classic_hub::active()) return false;
+
+    nlohmann::json req{ {"identity", pchIdentity ? pchIdentity : ""} };
+    auto appid = settings->get_local_game_id().AppID();
+    auto alive = hub_alive;
+    PRINT_DEBUG("classic hub: requesting web api ticket %u for '%s'", handle, pchIdentity ? pchIdentity : "");
+    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/webapi-ticket", req.dump(),
+        [this, alive, handle, appid](bool ok, long status, const std::string &body) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            GetTicketForWebApiResponse_t data{};
+            data.m_hAuthTicket = handle;
+            data.m_eResult = EResult::k_EResultFail;
+            bool cancelled = std::none_of(outbound.begin(), outbound.end(), [handle](Auth_Data const &a) { return a.number == handle; });
+            if (ok) {
+                try {
+                    auto j = nlohmann::json::parse(body);
+                    auto hex = j.at("ticket").get<std::string>();
+                    uint32 hub_id = j.value("id", 0u);
+                    if (cancelled) {
+                        // the game gave up on it before it arrived: let steam forget it too
+                        classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/webapi-ticket/" + std::to_string(hub_id) + "/cancel", "{}",
+                            [](bool, long, const std::string &) {});
+                        return;
+                    }
+                    if (hex.size() / 2 <= sizeof(data.m_rgubTicket) && hex.size() % 2 == 0) {
+                        for (size_t i = 0; i < hex.size() / 2; ++i)
+                            data.m_rgubTicket[i] = (uint8)std::stoul(hex.substr(i * 2, 2), nullptr, 16);
+                        data.m_cubTicket = (int)(hex.size() / 2);
+                        data.m_eResult = EResult::k_EResultOK;
+                        hub_webapi_tickets[handle] = hub_id;
+                        PRINT_DEBUG("classic hub: web api ticket %u is hub ticket %u (%i bytes)", handle, hub_id, data.m_cubTicket);
+                    }
+                } catch (...) {
+                    data.m_eResult = EResult::k_EResultFail;
+                }
+            }
+            if (cancelled) return;
+            if (data.m_eResult != EResult::k_EResultOK)
+                PRINT_DEBUG("classic hub: web api ticket %u failed (%li)", handle, status);
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+    return true;
 }
 
 CSteamID Auth_Manager::fakeUser()
@@ -888,6 +943,13 @@ CSteamID Auth_Manager::fakeUser()
 
 void Auth_Manager::cancelTicket(uint32 number)
 {
+    auto hub_ticket = hub_webapi_tickets.find(number);
+    if (hub_ticket != hub_webapi_tickets.end()) {
+        classic_hub::post_async("/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/webapi-ticket/" +
+            std::to_string(hub_ticket->second) + "/cancel", "{}", [](bool, long, const std::string &) {});
+        hub_webapi_tickets.erase(hub_ticket);
+    }
+
     auto ticket = std::find_if(outbound.begin(), outbound.end(), [&number](Auth_Data const& item) { return item.number == number; });
     if (outbound.end() == ticket)
         return;
