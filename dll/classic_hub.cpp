@@ -1,4 +1,4 @@
-/* classic-steam-hub bridge, see dll/classic_hub.h */
+/* steam hub bridge, see dll/classic_hub.h */
 
 #include "dll/classic_hub.h"
 #include "dll/common_includes.h"
@@ -78,19 +78,14 @@ std::string url_encode(const std::string &s)
     return out;
 }
 
-size_t discard_body(char *, size_t size, size_t nmemb, void *)
-{
-    return size * nmemb;
-}
-
 size_t collect_body(char *data, size_t size, size_t nmemb, void *userp)
 {
     static_cast<std::string *>(userp)->append(data, size * nmemb);
     return size * nmemb;
 }
 
-// POST a json body and read the response; returns the http status (0 on connection failure)
-long post_json(const std::string &path, const std::string &json_body, std::string &response, long timeout_secs)
+// one request, response body in response; returns the http status (0 on connection failure)
+long send(const std::string &method, const std::string &path, const std::string &json_body, std::string &response, long timeout_secs)
 {
     CURL *c = curl_easy_init();
     if (!c) return 0;
@@ -98,17 +93,19 @@ long post_json(const std::string &path, const std::string &json_body, std::strin
     const std::string url = hub_url() + path;
     const std::string key_header = "X-Hub-Key: " + hub_key();
     struct curl_slist *headers = curl_slist_append(nullptr, key_header.c_str());
-    headers = curl_slist_append(headers, "Content-Type: application/json");
 
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_POST, 1L);
-    curl_easy_setopt(c, CURLOPT_POSTFIELDS, json_body.c_str());
-    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)json_body.size());
+    if (method != "GET") {
+        curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDS, json_body.c_str());
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)json_body.size());
+        if (!json_body.empty()) headers = curl_slist_append(headers, "Content-Type: application/json");
+    }
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, timeout_secs);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_NOPROXY, "*");
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "*"); // the hub is on the LAN or on this device
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, collect_body);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &response);
 
@@ -121,40 +118,62 @@ long post_json(const std::string &path, const std::string &json_body, std::strin
     return status;
 }
 
-// POST with an empty body; returns the http status (0 on connection failure)
-long post(const std::string &path)
+void init_curl()
 {
-    CURL *c = curl_easy_init();
-    if (!c) return 0;
-
-    const std::string url = hub_url() + path;
-    const std::string key_header = "X-Hub-Key: " + hub_key();
-    struct curl_slist *headers = curl_slist_append(nullptr, key_header.c_str());
-
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_POST, 1L);
-    curl_easy_setopt(c, CURLOPT_POSTFIELDS, "");
-    curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, 0L);
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_NOPROXY, "*"); // the hub is on the LAN
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, discard_body);
-
-    long status = 0;
-    if (curl_easy_perform(c) == CURLE_OK) {
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
-    }
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(c);
-    return status;
+    static std::once_flag once{};
+    std::call_once(once, [] { curl_global_init(CURL_GLOBAL_ALL); }); // refcounted, fine if the emu's networking already did it
 }
 
+// what classic-steam-hub could do before it had /api/capabilities
+const std::set<std::string> legacy_features{
+    feature::achievements, feature::leaderboards, feature::personas, feature::webapi_tickets
+};
+
+std::mutex features_mutex{};       // guards the two below, never held during a request
+std::mutex features_fetch_mutex{}; // one fetch at a time
+bool features_known = false;
+std::set<std::string> features{};
+
+// asks the hub what it can do if we don't know yet; blocks on the network, so only for background threads.
+// Being unreachable isn't remembered: "can't tell" must never turn into "doesn't have it".
+Support ask_support(const std::string &feature)
+{
+    auto known = known_support(feature);
+    if (known != Support::unknown) return known;
+
+    std::lock_guard<std::mutex> fetch_lock(features_fetch_mutex);
+    known = known_support(feature);
+    if (known != Support::unknown) return known;
+
+    init_curl();
+    std::string body{};
+    long status = send("GET", "/api/capabilities", "", body, 10);
+    PRINT_DEBUG("hub capabilities -> %li %s", status, body.c_str());
+
+    std::set<std::string> got{};
+    if (status == 200) {
+        try {
+            const auto reply = nlohmann::json::parse(body);
+            for (const auto &f : reply.at("features")) got.insert(f.get<std::string>());
+        } catch (...) {
+            return Support::unknown;
+        }
+    } else if (status == 404) {
+        got = legacy_features;
+    } else {
+        return Support::unknown;
+    }
+    {
+        std::lock_guard<std::mutex> lock(features_mutex);
+        features = got;
+        features_known = true;
+    }
+    return known_support(feature);
+}
+
+// achievement unlocks, sent in order
 void worker()
 {
-    curl_global_init(CURL_GLOBAL_ALL); // refcounted, fine if the emu's networking already did it
-
     while (true) {
         Event ev{};
         {
@@ -167,9 +186,14 @@ void worker()
         // a few retries with backoff for when the hub is restarting or the network blips;
         // 4xx (bad key, unknown app) won't get better by retrying
         for (int attempt = 0; attempt < 5; ++attempt) {
-            long status = post(ev.path);
-            PRINT_DEBUG("classic hub POST %s -> %li", ev.path.c_str(), status);
-            if (status >= 200 && status < 500) break;
+            auto support = ask_support(feature::achievements);
+            if (support == Support::no) break;
+            if (support == Support::yes) {
+                std::string ignored{};
+                long status = send("POST", ev.path, "", ignored, 15);
+                PRINT_DEBUG("classic hub POST %s -> %li", ev.path.c_str(), status);
+                if (status >= 200 && status < 500) break;
+            }
             std::this_thread::sleep_for(std::chrono::seconds(2 << attempt));
         }
     }
@@ -182,7 +206,7 @@ void enqueue(std::string path)
     std::lock_guard<std::mutex> lock(queue_mutex);
     if (!worker_started) {
         worker_started = true;
-        curl_global_init(CURL_GLOBAL_ALL);
+        init_curl();
         std::thread(worker).detach();
     }
     queue.push_back(Event{ std::move(path) });
@@ -218,18 +242,41 @@ std::string persona_avatar_path()
     return active() ? env("GBE_CLASSIC_AVATAR") : std::string();
 }
 
-void post_async(const std::string &path, const std::string &json_body,
+Support known_support(const std::string &feature)
+{
+    if (!active()) return Support::no;
+    std::lock_guard<std::mutex> lock(features_mutex);
+    if (!features_known) return Support::unknown;
+    return features.count(feature) ? Support::yes : Support::no;
+}
+
+void prefetch_support()
+{
+    if (!active()) return;
+    std::thread([] { ask_support(feature::inventory); }).detach();
+}
+
+void request_async(const std::string &feature, const std::string &method, const std::string &path,
+                   const std::string &json_body, long timeout_secs, std::function<void(const Reply &reply)> done)
+{
+    std::thread([feature, method, path, json_body, timeout_secs, done] {
+        Reply reply{};
+        reply.support = ask_support(feature);
+        if (reply.support == Support::yes) {
+            init_curl();
+            reply.status = send(method, path, json_body, reply.body, timeout_secs);
+            PRINT_DEBUG("hub %s %s -> %li", method.c_str(), path.c_str(), reply.status);
+        }
+        done(reply);
+    }).detach();
+}
+
+void post_async(const std::string &feature, const std::string &path, const std::string &json_body,
                 std::function<void(bool ok, long status, const std::string &body)> done)
 {
-    static std::once_flag curl_init{};
-    std::call_once(curl_init, [] { curl_global_init(CURL_GLOBAL_ALL); });
-
-    std::thread([path, json_body, done] {
-        std::string body{};
-        long status = post_json(path, json_body, body, 15);
-        PRINT_DEBUG("classic hub POST %s -> %li", path.c_str(), status);
-        done(status >= 200 && status < 300, status, body);
-    }).detach();
+    request_async(feature, "POST", path, json_body, 15, [done](const Reply &reply) {
+        done(reply.ok(), reply.status, reply.body);
+    });
 }
 
 namespace {
@@ -269,7 +316,7 @@ void request_names(const std::vector<uint64_t> &steamids, std::function<void(con
     }
     if (asked.empty()) return;
 
-    post_async("/api/personas", nlohmann::json{ {"ids", ids} }.dump(), [asked, done](bool ok, long, const std::string &body) {
+    post_async(feature::personas, "/api/personas", nlohmann::json{ {"ids", ids} }.dump(), [asked, done](bool ok, long, const std::string &body) {
         std::vector<uint64_t> got{};
         if (ok) {
             try {

@@ -305,7 +305,7 @@ bool Steam_User_Stats::hub_find_leaderboard(const std::string &name, bool create
     nlohmann::json req{ {"name", name}, {"create", create}, {"sortMethod", (int)sort}, {"displayType", (int)display} };
     auto appid = settings->get_local_game_id().AppID();
     auto alive = hub_alive;
-    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/find", req.dump(),
+    classic_hub::post_async(classic_hub::feature::leaderboards, "/api/apps/" + std::to_string(appid) + "/leaderboards/find", req.dump(),
         [this, alive, name, create, sort, display, api](bool ok, long status, const std::string &body) {
             std::lock_guard<std::recursive_mutex> lock(global_mutex);
             if (!*alive) return;
@@ -361,7 +361,7 @@ void Steam_User_Stats::hub_download_entries(SteamLeaderboard_t board_handle, con
     int request = req.value("request", 0);
     int range = req.value("end", 0) - req.value("start", 0) + 1;
 
-    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/entries", req.dump(),
+    classic_hub::post_async(classic_hub::feature::leaderboards, "/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/entries", req.dump(),
         [this, alive, api, board_handle, local_id, request, range](bool ok, long status, const std::string &body) {
             std::lock_guard<std::recursive_mutex> lock(global_mutex);
             if (!*alive) return;
@@ -779,7 +779,7 @@ SteamAPICall_t Steam_User_Stats::UploadLeaderboardScore( SteamLeaderboard_t hSte
         auto api = callback_results->reserveCallResult();
         auto alive = hub_alive;
         auto appid = settings->get_local_game_id().AppID();
-        classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/score", req.dump(),
+        classic_hub::post_async(classic_hub::feature::leaderboards, "/api/apps/" + std::to_string(appid) + "/leaderboards/" + std::to_string(board.hub_id) + "/score", req.dump(),
             [this, alive, api, data, hSteamLeaderboard](bool ok, long status, const std::string &body) mutable {
                 std::lock_guard<std::recursive_mutex> lock(global_mutex);
                 if (!*alive) return;

@@ -893,7 +893,7 @@ bool Auth_Manager::hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity
     auto appid = settings->get_local_game_id().AppID();
     auto alive = hub_alive;
     PRINT_DEBUG("classic hub: requesting web api ticket %u for '%s'", handle, pchIdentity ? pchIdentity : "");
-    classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/webapi-ticket", req.dump(),
+    classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(appid) + "/webapi-ticket", req.dump(),
         [this, alive, handle, appid](bool ok, long status, const std::string &body) {
             std::lock_guard<std::recursive_mutex> lock(global_mutex);
             if (!*alive) return;
@@ -909,7 +909,7 @@ bool Auth_Manager::hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity
                     uint32 hub_id = j.value("id", 0u);
                     if (cancelled) {
                         // the game gave up on it before it arrived: let steam forget it too
-                        classic_hub::post_async("/api/apps/" + std::to_string(appid) + "/webapi-ticket/" + std::to_string(hub_id) + "/cancel", "{}",
+                        classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(appid) + "/webapi-ticket/" + std::to_string(hub_id) + "/cancel", "{}",
                             [](bool, long, const std::string &) {});
                         return;
                     }
@@ -945,7 +945,7 @@ void Auth_Manager::cancelTicket(uint32 number)
 {
     auto hub_ticket = hub_webapi_tickets.find(number);
     if (hub_ticket != hub_webapi_tickets.end()) {
-        classic_hub::post_async("/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/webapi-ticket/" +
+        classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/webapi-ticket/" +
             std::to_string(hub_ticket->second) + "/cancel", "{}", [](bool, long, const std::string &) {});
         hub_webapi_tickets.erase(hub_ticket);
     }
