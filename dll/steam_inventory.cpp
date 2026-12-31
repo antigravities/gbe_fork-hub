@@ -246,10 +246,13 @@ void Steam_Inventory::hub_load_definitions()
             bool complete = false;
             if (reply.ok()) {
                 try {
-                    for (const auto &def : nlohmann::json::parse(reply.body)) {
-                        auto properties = nlohmann::json::object();
-                        for (auto it = def.begin(); it != def.end(); ++it) properties[it.key()] = json_text(it.value());
-                        definitions[std::to_string(json_id(def, "itemdefid"))] = std::move(properties);
+                    auto parsed = nlohmann::json::parse(reply.body);
+                    for (auto &def : parsed) {
+                        const auto id = std::to_string(json_id(def, "itemdefid"));
+                        for (auto &property : def) {
+                            if (!property.is_string()) property = property.dump();
+                        }
+                        definitions[id] = std::move(def); // some games have thousands, don't keep them twice
                     }
                     complete = true;
                 } catch (const std::exception &e) {
