@@ -21,6 +21,13 @@
 
 #define SEND_FRIEND_RATE 4.0
 
+// how often the real friends list is read again, and how soon after a try that got nothing
+constexpr const std::chrono::seconds HUB_FRIENDS_INTERVAL{ 20 };
+constexpr const std::chrono::seconds HUB_FRIENDS_RETRY{ 5 };
+// how long a game that reads the list before it's there has to wait, once
+constexpr const std::chrono::seconds HUB_FRIENDS_WAIT{ 3 };
+constexpr const size_t HUB_AVATARS_AT_ONCE = 4;
+
 
 Friend* Steam_Friends::find_friend(CSteamID id)
 {
@@ -29,6 +36,208 @@ Friend* Steam_Friends::find_friend(CSteamID id)
         return NULL;
 
     return &(*f);
+}
+
+const Hub_Friend* Steam_Friends::find_hub_friend(CSteamID id)
+{
+    auto f = std::find_if(hub_friends.begin(), hub_friends.end(), [&id](const Hub_Friend &item) { return item.id == id.ConvertToUint64(); });
+    return hub_friends.end() == f ? nullptr : &(*f);
+}
+
+CSteamID Steam_Friends::friend_at(size_t index)
+{
+    if (index < friends.size()) return CSteamID((uint64)friends[index].id());
+    index -= friends.size();
+    for (const auto &f : hub_friends) {
+        if (find_friend(CSteamID(f.id))) continue;
+        if (!index--) return CSteamID(f.id);
+    }
+    return k_steamIDNil;
+}
+
+size_t Steam_Friends::count_friends()
+{
+    return friends.size() + std::count_if(hub_friends.begin(), hub_friends.end(), [this](const Hub_Friend &f) { return !find_friend(CSteamID(f.id)); });
+}
+
+void Steam_Friends::ask_hub_friends()
+{
+    if (classic_hub::known_support(classic_hub::feature::friends) == classic_hub::Support::no) return;
+
+    auto inbox = hub_inbox;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (inbox->asking) return;
+        inbox->asking = true;
+    }
+    hub_last_ask = std::chrono::steady_clock::now();
+    classic_hub::request_async(classic_hub::feature::friends, "GET", "/api/friends", "", 15, [inbox](const classic_hub::Reply &reply) {
+        std::vector<Hub_Friend> list{};
+        std::set<uint64> new_names{};
+        bool ok = reply.ok();
+        if (ok) {
+            try {
+                const auto json = nlohmann::json::parse(reply.body);
+                for (const auto &e : json.at("friends")) {
+                    Hub_Friend f{};
+                    f.id = e.at("steamId").get<uint64_t>();
+                    f.state = static_cast<EPersonaState>(e.value("state", 0));
+                    f.game_id = std::strtoull(e.value("gameId", std::string("0")).c_str(), nullptr, 10);
+                    if (!f.id) continue;
+
+                    const auto name = e.value("name", std::string());
+                    const char *known = classic_hub::known_name(f.id);
+                    if (!name.empty() && (!known || name != known)) {
+                        classic_hub::remember_name(f.id, name);
+                        new_names.insert(f.id);
+                    }
+                    list.push_back(f);
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (ok) {
+            inbox->list = std::move(list);
+            inbox->have_list = true;
+        }
+        inbox->new_names.insert(new_names.begin(), new_names.end());
+        inbox->answered = true;
+        inbox->asking = false;
+        inbox->cv.notify_all();
+    });
+}
+
+// Real steam has the list as soon as the game starts, and some games only read it once.
+void Steam_Friends::wait_for_hub_friends()
+{
+    if (hub_list_loaded || classic_hub::known_support(classic_hub::feature::friends) == classic_hub::Support::no) return;
+
+    if (!hub_waited) {
+        hub_waited = true;
+        {
+            std::unique_lock<std::mutex> lock(hub_inbox->mutex);
+            hub_inbox->cv.wait_for(lock, HUB_FRIENDS_WAIT, [this] { return hub_inbox->answered; });
+        }
+        take_hub_friends();
+    }
+    if (!hub_list_loaded) hub_list_missed = true;
+}
+
+void Steam_Friends::take_hub_friends()
+{
+    std::vector<Hub_Friend> list{};
+    std::set<uint64> new_names{};
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        if (!hub_inbox->have_list) return;
+        hub_inbox->have_list = false;
+        list.swap(hub_inbox->list);
+        new_names.swap(hub_inbox->new_names);
+    }
+    const uint64 me = settings->get_local_steam_id().ConvertToUint64();
+    list.erase(std::remove_if(list.begin(), list.end(), [me](const Hub_Friend &f) { return f.id == me; }), list.end());
+
+    std::map<uint64, Hub_Friend> before{};
+    for (const auto &f : hub_friends) before[f.id] = f;
+
+    // the first list isn't news to a game that hasn't looked yet
+    const bool tell_new = hub_list_loaded || hub_list_missed;
+    std::vector<std::pair<uint64, int>> changes{};
+    for (const auto &f : list) {
+        int flags = 0;
+        auto old = before.find(f.id);
+        if (before.end() == old) {
+            if (tell_new) flags = k_EPersonaChangeRelationshipChanged | k_EPersonaChangeName | k_EPersonaChangeStatus;
+        } else {
+            if (old->second.state != f.state) {
+                flags |= k_EPersonaChangeStatus;
+                if (old->second.state == k_EPersonaStateOffline) flags |= k_EPersonaChangeComeOnline;
+                if (f.state == k_EPersonaStateOffline) flags |= k_EPersonaChangeGoneOffline;
+            }
+            if (old->second.game_id != f.game_id) flags |= k_EPersonaChangeGamePlayed;
+            if (new_names.count(f.id)) flags |= k_EPersonaChangeName;
+            before.erase(old);
+        }
+        if (flags) changes.emplace_back(f.id, flags);
+    }
+    for (const auto &gone : before) changes.emplace_back(gone.first, k_EPersonaChangeRelationshipChanged);
+
+    PRINT_DEBUG("%zu friends from the hub, %zu changed", list.size(), changes.size());
+    hub_friends = std::move(list);
+    hub_list_loaded = true;
+    for (const auto &change : changes) persona_change(CSteamID(change.first), static_cast<EPersonaChange>(change.second));
+}
+
+bool Steam_Friends::hub_avatar_loading(CSteamID id)
+{
+    if (classic_hub::known_support(classic_hub::feature::friends) == classic_hub::Support::no) return false;
+    if (!id.BIndividualAccount() || find_friend(id)) return false;
+    // the launcher already passed our picture in
+    if (id == settings->get_local_steam_id() && !classic_hub::persona_avatar_path().empty()) return false;
+
+    auto added = hub_avatars.emplace(id.ConvertToUint64(), false);
+    if (added.second) {
+        hub_avatar_queue.push_back(id.ConvertToUint64());
+        ask_hub_avatars();
+    }
+    return !added.first->second;
+}
+
+void Steam_Friends::ask_hub_avatars()
+{
+    while (hub_avatars_loading < HUB_AVATARS_AT_ONCE && !hub_avatar_queue.empty()) {
+        const uint64 id = hub_avatar_queue.front();
+        hub_avatar_queue.pop_front();
+        ++hub_avatars_loading;
+
+        auto inbox = hub_inbox;
+        // the emulator may know us by another id than steam
+        const std::string who = id == settings->get_local_steam_id().ConvertToUint64() ? "me" : std::to_string(id);
+        classic_hub::request_async(classic_hub::feature::friends, "GET", "/api/avatars/" + who, "", 15, [inbox, id](const classic_hub::Reply &reply) {
+            Hub_Friends_Inbox::Avatar avatar{};
+            avatar.id = id;
+            if (reply.ok()) {
+                avatar.small_image = Local_Storage::decode_image_resized(reply.body, 32);
+                avatar.medium_image = Local_Storage::decode_image_resized(reply.body, 64);
+                avatar.large_image = Local_Storage::decode_image_resized(reply.body, 184);
+            }
+            std::lock_guard<std::mutex> lock(inbox->mutex);
+            inbox->avatars.push_back(std::move(avatar));
+        });
+    }
+}
+
+void Steam_Friends::take_hub_avatars()
+{
+    std::vector<Hub_Friends_Inbox::Avatar> loaded{};
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        loaded.swap(hub_inbox->avatars);
+    }
+    for (const auto &avatar : loaded) {
+        --hub_avatars_loading;
+        hub_avatars[avatar.id] = true;
+        if (!avatar.large_image.empty()) {
+            struct Avatar_Numbers numbers{};
+            numbers.smallest = settings->add_image(avatar.small_image, 32, 32);
+            numbers.medium = settings->add_image(avatar.medium_image, 64, 64);
+            numbers.large = settings->add_image(avatar.large_image, 184, 184);
+            avatars[avatar.id] = numbers;
+        }
+
+        // also when there is no picture: the game is waiting for one of these
+        AvatarImageLoaded_t data{};
+        data.m_steamID = CSteamID(avatar.id);
+        data.m_iImage = add_friend_avatars(CSteamID(avatar.id)).large;
+        data.m_iWide = 184;
+        data.m_iTall = 184;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        persona_change(CSteamID(avatar.id), k_EPersonaChangeAvatar);
+    }
+    if (!loaded.empty()) ask_hub_avatars();
 }
 
 void Steam_Friends::persona_change(CSteamID id, EPersonaChange flags)
@@ -63,6 +272,11 @@ struct Avatar_Numbers Steam_Friends::add_friend_avatars(CSteamID id)
     }
 
     struct Avatar_Numbers avatar_numbers{};
+    if (hub_avatar_loading(id)) {
+        avatar_numbers.large = -1; // = not loaded yet. Only the large one has that, the others say "none"
+        return avatar_numbers;
+    }
+
     std::string small_avatar(32 * 32 * 4, 0);
     std::string medium_avatar(64 * 64 * 4, 0);
     std::string large_avatar(184 * 184 * 4, 0);
@@ -186,6 +400,8 @@ Steam_Friends::Steam_Friends(Settings* settings, class Local_Storage* local_stor
     this->network->setCallback(CALLBACK_ID_FRIEND_MESSAGES, settings->get_local_steam_id(), &Steam_Friends::steam_friends_callback, this);
     this->network->setCallback(CALLBACK_ID_USER_STATUS, settings->get_local_steam_id(), &Steam_Friends::steam_friends_callback, this);
     this->run_every_runcb->add(&Steam_Friends::steam_friends_run_every_runcb, this);
+
+    ask_hub_friends();
 }
 
 Steam_Friends::~Steam_Friends()
@@ -294,7 +510,10 @@ int Steam_Friends::GetFriendCount( int iFriendFlags )
     PRINT_DEBUG("%i", iFriendFlags);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     int count = 0;
-    if (ok_friend_flags(iFriendFlags)) count = static_cast<int>(friends.size());
+    if (ok_friend_flags(iFriendFlags)) {
+        wait_for_hub_friends();
+        count = static_cast<int>(count_friends());
+    }
     PRINT_DEBUG("count %i", count);
     return count;
 }
@@ -316,9 +535,7 @@ CSteamID Steam_Friends::GetFriendByIndex( int iFriend, int iFriendFlags )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     CSteamID id = k_steamIDNil;
     if (ok_friend_flags(iFriendFlags)) {
-        if (iFriend >= 0 && static_cast<size_t>(iFriend) < friends.size()) {
-            id = CSteamID((uint64)friends[iFriend].id());
-        }
+        if (iFriend >= 0) id = friend_at(static_cast<size_t>(iFriend));
     }
     
     return id;
@@ -353,7 +570,8 @@ EFriendRelationship Steam_Friends::GetFriendRelationship( CSteamID steamIDFriend
     PRINT_DEBUG("%llu", steamIDFriend.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (steamIDFriend == settings->get_local_steam_id()) return k_EFriendRelationshipNone; //Real steam behavior
-    if (find_friend(steamIDFriend)) return k_EFriendRelationshipFriend;
+    wait_for_hub_friends();
+    if (find_friend(steamIDFriend) || find_hub_friend(steamIDFriend)) return k_EFriendRelationshipFriend;
 
     return k_EFriendRelationshipNone;
 }
@@ -368,6 +586,8 @@ EPersonaState Steam_Friends::GetFriendPersonaState( CSteamID steamIDFriend )
     EPersonaState state = k_EPersonaStateOffline;
     if (steamIDFriend == settings->get_local_steam_id() || find_friend(steamIDFriend)) {
         state = k_EPersonaStateOnline;
+    } else if (auto f = find_hub_friend(steamIDFriend)) {
+        state = f->state;
     }
 
     //works because all of those who could be in a lobby are our friends
@@ -555,6 +775,18 @@ bool Steam_Friends::GetFriendGamePlayed( CSteamID steamIDFriend, STEAM_OUT_STRUC
             }
 
             ret = true;
+        } else if (auto hub_friend = find_hub_friend(steamIDFriend)) {
+            if (hub_friend->game_id) {
+                if (pFriendGameInfo) {
+                    pFriendGameInfo->m_gameID = CGameID(hub_friend->game_id);
+                    pFriendGameInfo->m_unGameIP = 0;
+                    pFriendGameInfo->m_usGamePort = 0;
+                    pFriendGameInfo->m_usQueryPort = 0;
+                    pFriendGameInfo->m_steamIDLobby = k_steamIDNil; // there are no real lobbies here to join
+                }
+
+                ret = true;
+            }
         }
     }
 
@@ -655,7 +887,10 @@ bool Steam_Friends::HasFriend( CSteamID steamIDFriend, int iFriendFlags )
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     bool ret = false;
-    if (ok_friend_flags(iFriendFlags)) if (find_friend(steamIDFriend)) ret = true;
+    if (ok_friend_flags(iFriendFlags)) {
+        wait_for_hub_friends();
+        ret = find_friend(steamIDFriend) || find_hub_friend(steamIDFriend);
+    }
     
     return ret;
 }
@@ -963,6 +1198,8 @@ bool Steam_Friends::RequestUserInformation( CSteamID steamIDUser, bool bRequireN
     PRINT_DEBUG("%llu", steamIDUser.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
 
+    bool waiting = false;
+
     // classic hub: unknown real steam accounts get looked up; the game hears back through PersonaStateChange_t
     if (classic_hub::active() && steamIDUser != settings->get_local_steam_id() && !find_friend(steamIDUser)
         && steamIDUser.BIndividualAccount() && !classic_hub::known_name(steamIDUser.ConvertToUint64())) {
@@ -972,11 +1209,13 @@ bool Steam_Friends::RequestUserInformation( CSteamID steamIDUser, bool bRequireN
             if (!*alive) return;
             for (auto id : got) persona_change((uint64)id, k_EPersonaChangeName);
         });
-        return true;
+        waiting = true;
     }
 
-    //We already know everything
-    return false;
+    if (!bRequireNameOnly && !avatars.count(steamIDUser.ConvertToUint64()) && hub_avatar_loading(steamIDUser)) waiting = true;
+
+    // false = we already know everything
+    return waiting;
 }
 
 
@@ -1488,6 +1727,12 @@ void Steam_Friends::RunCallbacks()
         network->sendToAllIndividuals(&msg, true);
         modified = false;
         last_sent_friends = std::chrono::high_resolution_clock::now();
+    }
+
+    if (classic_hub::active()) {
+        take_hub_friends();
+        take_hub_avatars();
+        if (std::chrono::steady_clock::now() - hub_last_ask >= (hub_list_loaded ? HUB_FRIENDS_INTERVAL : HUB_FRIENDS_RETRY)) ask_hub_friends();
     }
 }
 

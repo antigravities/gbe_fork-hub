@@ -376,7 +376,8 @@ void cancel_ticket(const std::string &feature, uint32_t appid, uint32_t id)
 
 namespace {
 std::mutex names_mutex{};
-std::map<uint64_t, std::string> names{};   // nodes never move or get erased, so c_str() pointers stay valid
+std::set<std::string> name_pool{};          // nothing gets erased, so pointers handed to the game never dangle
+std::map<uint64_t, const char *> names{};   // into name_pool
 std::set<uint64_t> names_in_flight{};
 }
 
@@ -384,14 +385,14 @@ void remember_name(uint64_t steamid, const std::string &name)
 {
     if (!steamid || name.empty()) return;
     std::lock_guard<std::mutex> lock(names_mutex);
-    names.emplace(steamid, name); // keep the first one so pointers handed to the game never dangle
+    names[steamid] = name_pool.insert(name).first->c_str();
 }
 
 const char *known_name(uint64_t steamid)
 {
     std::lock_guard<std::mutex> lock(names_mutex);
     auto it = names.find(steamid);
-    return it == names.end() ? nullptr : it->second.c_str();
+    return it == names.end() ? nullptr : it->second;
 }
 
 void request_names(const std::vector<uint64_t> &steamids, std::function<void(const std::vector<uint64_t> &)> done)

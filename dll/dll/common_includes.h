@@ -44,6 +44,7 @@
 #include <iterator>
 
 #include <vector>
+#include <deque>
 #include <map>
 #include <set>
 #include <queue>

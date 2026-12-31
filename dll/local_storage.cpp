@@ -210,6 +210,11 @@ std::string Local_Storage::load_image_resized(std::string const& image_path, std
     return empty_str;
 }
 
+std::string Local_Storage::decode_image_resized(std::string const& file_data, int resolution)
+{
+    return empty_str;
+}
+
 bool Local_Storage::save_screenshot(std::string const& image_path, uint8_t* img_ptr, int32_t width, int32_t height, int32_t channels)
 {
     return false;
@@ -925,6 +930,21 @@ std::string Local_Storage::load_image_resized(std::string const& image_path, std
     }
 
     reset_LastError();
+    return resized_image;
+}
+
+std::string Local_Storage::decode_image_resized(std::string const& file_data, int resolution)
+{
+    std::string resized_image{};
+    int width = 0;
+    int height = 0;
+    unsigned char *img = stbi_load_from_memory((const unsigned char*)file_data.data(), (int)file_data.size(), &width, &height, nullptr, 4);
+    PRINT_DEBUG("%zu bytes -> %s", file_data.size(), (img ? "loaded" : stbi_failure_reason()));
+    if (img) {
+        resized_image.resize((size_t)resolution * resolution * 4);
+        stbir_resize_uint8_linear(img, width, height, 0, (unsigned char*)&resized_image[0], resolution, resolution, 0, STBIR_RGBA);
+        stbi_image_free(img);
+    }
     return resized_image;
 }
 

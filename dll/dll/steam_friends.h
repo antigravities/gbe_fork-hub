@@ -27,6 +27,30 @@ struct Avatar_Numbers {
     int large{};
 };
 
+// a friend of the real steam account, from the hub. The name is in classic_hub's list of names.
+struct Hub_Friend {
+    uint64 id{};
+    EPersonaState state = k_EPersonaStateOffline;
+    uint64 game_id{}; // 0 = not in a game
+};
+
+// what the hub's answers leave for the game's thread. Has its own lock, so waiting for it is fine with the global lock held.
+struct Hub_Friends_Inbox {
+    struct Avatar {
+        uint64 id{};
+        std::string small_image{}, medium_image{}, large_image{}; // empty = the account has no picture
+    };
+
+    std::mutex mutex{};
+    std::condition_variable cv{};
+    bool answered{};   // at least one try finished, successful or not
+    bool asking{};
+    bool have_list{};  // list is newer than what the game sees
+    std::vector<Hub_Friend> list{};
+    std::set<uint64> new_names{};
+    std::vector<Avatar> avatars{};
+};
+
 class Steam_Friends : 
 public ISteamFriends001,
 public ISteamFriends002,
@@ -69,7 +93,35 @@ public ISteamFriends
     // classic hub name lookups check this before touching us after they come back
     std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true);
 
+    // the real friends list. Changes only while the game runs callbacks, like on real steam, or before it was first read.
+    std::vector<Hub_Friend> hub_friends{};
+    bool hub_list_loaded{};
+    bool hub_list_missed{}; // the game read the list before it was there
+    std::shared_ptr<Hub_Friends_Inbox> hub_inbox = std::make_shared<Hub_Friends_Inbox>();
+    std::chrono::steady_clock::time_point hub_last_ask{};
+    bool hub_waited{};
+    std::map<uint64, bool> hub_avatars{}; // every account whose picture was wanted, true = the hub is done with it
+    std::deque<uint64> hub_avatar_queue{}; // not asked for yet
+    size_t hub_avatars_loading{};
+
     Friend *find_friend(CSteamID id);
+
+    const Hub_Friend *find_hub_friend(CSteamID id);
+
+    // the friend at an index over both lists, nil past the end. Someone on the LAN who is a real friend too counts once.
+    CSteamID friend_at(size_t index);
+    size_t count_friends();
+
+    void ask_hub_friends();
+    void wait_for_hub_friends();
+    void take_hub_friends();
+    void take_hub_avatars();
+
+    void ask_hub_avatars();
+
+    // Asks for an account's real picture. True while it's on its way; after that it's in avatars, or the hub has none and
+    // the normal avatars have to do.
+    bool hub_avatar_loading(CSteamID id);
 
     void persona_change(CSteamID id, EPersonaChange flags);
 

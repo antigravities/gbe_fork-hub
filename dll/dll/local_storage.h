@@ -99,6 +99,8 @@ public:
 
     std::vector<image_pixel_t> load_image(std::string const& image_path);
     static std::string load_image_resized(std::string const& image_path, std::string const& image_data, int resolution);
+    // the bytes of a jpg or png file -> resolution x resolution RGBA, empty if it can't be read
+    static std::string decode_image_resized(std::string const& file_data, int resolution);
     bool save_screenshot(std::string const& image_path, uint8_t* img_ptr, int32_t width, int32_t height, int32_t channels);
 
     static std::string sanitize_string(std::string name);

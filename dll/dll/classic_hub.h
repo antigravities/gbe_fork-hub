@@ -40,6 +40,7 @@ namespace feature {
     constexpr const char webapi_tickets[]    = "webapi-tickets";
     constexpr const char encrypted_tickets[] = "encrypted-tickets";
     constexpr const char inventory[]         = "inventory";
+    constexpr const char friends[]           = "friends";
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)
@@ -91,7 +92,7 @@ void cancel_ticket(const std::string &feature, uint32_t appid, uint32_t id);
 
 // --- persona names of real steam accounts (shared by everything that needs "who is this steamid") ---
 
-// remembers a name learned from the hub (e.g. on a leaderboard row). First name wins; returned pointers stay valid.
+// remembers a name learned from the hub (e.g. on a leaderboard row). A newer name replaces it.
 void remember_name(uint64_t steamid, const std::string &name);
 
 // the name if we know it, else nullptr. The pointer stays valid for the life of the process.

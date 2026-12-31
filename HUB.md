@@ -31,6 +31,7 @@ that has `achievements`, `leaderboards`, `personas` and `webapi-tickets`.
 | `webapi-tickets` | `POST /api/apps/{app}/webapi-ticket`, `.../{id}/cancel` |
 | `encrypted-tickets` | `POST /api/apps/{app}/encrypted-ticket` |
 | `inventory` | see below |
+| `friends` | `GET /api/friends`, `GET /api/avatars/{steamid}` |
 
 ### Tickets
 
@@ -49,6 +50,21 @@ not a game server it hosts.
 
 Steam only makes about one encrypted ticket a minute for a game. The emulator waits 100 seconds for that reply, so the hub
 can try again instead of passing on `LimitExceeded`.
+
+### Friends
+
+`GET /api/friends` returns the account's friends, without open requests or blocked accounts:
+
+`{"friends": [{"steamId", "name", "state": <EPersonaState>, "gameId": "<game id>", "avatar": "<hash>"}]}`
+
+`gameId` is a string because it doesn't fit in a JSON number, `"0"` = not in a game. The emulator reads the list again every
+20 seconds and tells the game what changed. A hub that doesn't have the list yet must answer with an error and not with an
+empty list. A game that asks for its friends before the first answer waits up to 3 seconds for it, once.
+
+`GET /api/avatars/{steamid}` returns the account's full size picture (jpg or png), 404 if it has none. It has to work for
+everyone and not only for friends, because games show pictures on leaderboards too. `me` is the account itself.
+
+Friends found on the LAN still work and come first. Lobbies and invites with the real friends aren't supported.
 
 ### Inventory
 
