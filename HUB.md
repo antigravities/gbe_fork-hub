@@ -20,15 +20,35 @@ Whatever starts the game sets these in its environment. Without the first two, n
 
 `GET /api/capabilities` returns `{"features": [...]}`. The emulator asks once and keeps its normal emulation for
 everything that isn't listed. If the hub can't be reached, that isn't taken as "not supported". A 404 means an older hub
-that has everything except `inventory`.
+that has `achievements`, `leaderboards`, `personas` and `webapi-tickets`.
 
 | feature | requests |
 |---|---|
 | `achievements` | `POST /api/achievements/{app}/{name}` |
 | `leaderboards` | `POST /api/apps/{app}/leaderboards/find`, `.../{id}/entries`, `.../{id}/score` |
 | `personas` | `POST /api/personas` |
+| `session-tickets` | `POST /api/apps/{app}/session-ticket`, `.../{id}/cancel` |
 | `webapi-tickets` | `POST /api/apps/{app}/webapi-ticket`, `.../{id}/cancel` |
+| `encrypted-tickets` | `POST /api/apps/{app}/encrypted-ticket` |
 | `inventory` | see below |
+
+### Tickets
+
+Paths are under `/api/apps/{app}`. Tickets and user data are hex strings.
+
+| request | body | reply | ISteamUser |
+|---|---|---|---|
+| `POST /session-ticket` | `{}` | `{"id", "ticket"}` | `GetAuthSessionTicket` |
+| `POST /webapi-ticket` | `{"identity"}` | `{"id", "ticket"}` | `GetAuthTicketForWebApi` |
+| `POST /session-ticket/{id}/cancel`, `POST /webapi-ticket/{id}/cancel` | `{}` | | `CancelAuthTicket` |
+| `POST /encrypted-ticket` | `{"userData"}` | `{"result": <EResult>, "ticket"}` | `RequestEncryptedAppTicket` |
+
+`GetAuthSessionTicket` has to give the game its ticket right away, so the game waits for that request, 5 seconds at most.
+After that, or if the hub has no ticket, it gets an emulated one. Only the game's own user gets real session tickets,
+not a game server it hosts.
+
+Steam only makes about one encrypted ticket a minute for a game. The emulator waits 100 seconds for that reply, so the hub
+can try again instead of passing on `LimitExceeded`.
 
 ### Inventory
 

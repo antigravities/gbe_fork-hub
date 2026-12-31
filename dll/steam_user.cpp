@@ -20,6 +20,7 @@
 #include "dll/appticket.h"
 #include "dll/base64.h"
 #include "dll/dll.h"
+#include "dll/classic_hub.h"
 
 Steam_User::Steam_User(Settings *settings, Local_Storage *local_storage, class Networking *network, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, bool is_server)
 {
@@ -36,6 +37,10 @@ Steam_User::Steam_User(Settings *settings, Local_Storage *local_storage, class N
 
 Steam_User::~Steam_User()
 {
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false; // ticket requests still in flight must not touch us
+    }
     delete auth_manager;
     delete voicechat;
 }
@@ -661,11 +666,14 @@ HAuthTicket Steam_User::GetAuthSessionTicket( void *pTicket, int cbMaxTicket, ui
 HAuthTicket Steam_User::GetAuthSessionTicket( void *pTicket, int cbMaxTicket, uint32 *pcbTicket, const SteamNetworkingIdentity *pSteamNetworkingIdentity )
 {
     PRINT_DEBUG("%p [%i] %p", pTicket, cbMaxTicket, pcbTicket);
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-
     if (!pTicket) return k_HAuthTicketInvalid;
-    
-    return auth_manager->getTicket(pTicket, cbMaxTicket, pcbTicket);
+
+    // before taking the lock, so the rest of the game's steam calls don't wait for the hub too
+    classic_hub::Ticket real{};
+    if (!is_server) real = classic_hub::session_ticket(settings->get_local_game_id().AppID());
+
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    return auth_manager->getTicket(pTicket, cbMaxTicket, pcbTicket, real);
 }
 
 // Request a ticket which will be used for webapi "ISteamUserAuth\AuthenticateUserTicket"
@@ -756,18 +764,67 @@ SteamAPICall_t Steam_User::RequestEncryptedAppTicket( void *pDataToInclude, int 
 {
     PRINT_DEBUG("%i %p", cbDataToInclude, pDataToInclude);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    std::string user_data{};
+    if (pDataToInclude && cbDataToInclude > 0) user_data.assign((const char *)pDataToInclude, (size_t)cbDataToInclude);
+
+    // only steam can make one that the game's backend can decrypt
+    using namespace classic_hub;
+    if (!is_server && known_support(feature::encrypted_tickets) != Support::no) {
+        auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/encrypted-ticket";
+        nlohmann::json req{ {"userData", to_hex(user_data.data(), user_data.size())} };
+        // steam only makes about one a minute, the hub may wait for that
+        request_async(feature::encrypted_tickets, "POST", path, req.dump(), 100, [this, alive, api, user_data](const Reply &reply) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            EncryptedAppTicketResponse_t data{};
+            data.m_eResult = k_EResultNoConnection;
+            if (reply.support == Support::no) {
+                make_encrypted_app_ticket(user_data);
+                data.m_eResult = k_EResultOK;
+            } else if (reply.ok()) {
+                try {
+                    const auto j = nlohmann::json::parse(reply.body);
+                    auto result = (EResult)j.at("result").get<int>();
+                    std::vector<uint8_t> ticket{};
+                    if (result == k_EResultOK && (!from_hex(j.at("ticket").get<std::string>(), ticket) || ticket.empty())) result = k_EResultFail;
+                    if (result == k_EResultOK) hub_encrypted_app_ticket.assign(ticket.begin(), ticket.end());
+                    data.m_eResult = result;
+                } catch (...) {
+                    data.m_eResult = k_EResultFail;
+                }
+            }
+            // configs.user.ini can have a real one too, only without the game's data in it
+            if (data.m_eResult != k_EResultOK && user_data.empty() && !this->settings->customEncryptedAppTicket.empty()) {
+                hub_encrypted_app_ticket.clear();
+                data.m_eResult = k_EResultOK;
+            }
+            PRINT_DEBUG("hub: encrypted app ticket -> http %li, result %i", reply.status, (int)data.m_eResult);
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
+
     EncryptedAppTicketResponse_t data;
 	data.m_eResult = k_EResultOK;
+    make_encrypted_app_ticket(user_data);
+    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    return ret;
+}
 
+void Steam_User::make_encrypted_app_ticket(const std::string &user_data)
+{
     DecryptedAppTicket ticket;
     ticket.TicketV1.Reset();
     ticket.TicketV2.Reset();
     ticket.TicketV4.Reset();
 
     ticket.TicketV1.TicketVersion = 1;
-    if (pDataToInclude) {
-        ticket.TicketV1.UserData.assign((uint8_t*)pDataToInclude, (uint8_t*)pDataToInclude + cbDataToInclude);
-    }
+    ticket.TicketV1.UserData.assign(user_data.begin(), user_data.end());
 
     ticket.TicketV2.TicketVersion = 4;
     ticket.TicketV2.SteamID = settings->get_local_steam_id().ConvertToUint64();
@@ -791,15 +848,11 @@ SteamAPICall_t Steam_User::RequestEncryptedAppTicket( void *pDataToInclude, int 
     SteamAppTicket_pb pb;
     pb.set_ticket_version_no(1);
     pb.set_crc_encryptedticket(0); // TODO: Find out how to compute the CRC
-    pb.set_cb_encrypteduserdata(cbDataToInclude);
+    pb.set_cb_encrypteduserdata(static_cast<uint32>(user_data.size()));
     pb.set_cb_encrypted_appownershipticket(static_cast<uint32>(serialized.size()) - 16);
     pb.mutable_encrypted_ticket()->assign(serialized.begin(), serialized.end()); // TODO: Find how to encrypt datas
 
     encrypted_app_ticket = pb.SerializeAsString();
-
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
 }
 
 // retrieve a finished ticket
@@ -807,8 +860,8 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
 {
     PRINT_DEBUG("%i %p %p", cbMaxTicket, pTicket, pcbTicket);
     
-    // Try to load a token from configs.user.ini first
-    if (!settings->customEncryptedAppTicket.empty()) {
+    // Try to load a token from configs.user.ini first, unless the game got one from the hub
+    if (hub_encrypted_app_ticket.empty() && !settings->customEncryptedAppTicket.empty()) {
         PRINT_DEBUG("Using token from configs.user.ini\n");
         
         uint32 ticket_size = static_cast<uint32>(settings->customEncryptedAppTicket.size());
@@ -828,7 +881,8 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
     }
     
     // Fallback to the standard ticket generation if no token was found or decoded
-    uint32 ticket_size = static_cast<uint32>(encrypted_app_ticket.size());
+    const std::string &ticket = hub_encrypted_app_ticket.empty() ? encrypted_app_ticket : hub_encrypted_app_ticket;
+    uint32 ticket_size = static_cast<uint32>(ticket.size());
     if (pcbTicket) *pcbTicket = ticket_size;
 
     if (cbMaxTicket <= 0) {
@@ -838,7 +892,7 @@ bool Steam_User::GetEncryptedAppTicket( void *pTicket, int cbMaxTicket, uint32 *
 
     if (!pTicket) return false;
     if (ticket_size > static_cast<uint32>(cbMaxTicket)) return false;
-    encrypted_app_ticket.copy((char *)pTicket, cbMaxTicket);
+    ticket.copy((char *)pTicket, cbMaxTicket);
 
     PRINT_DEBUG("copied successfully");
     return true;

@@ -33,11 +33,13 @@ std::string persona_avatar_path(); // local image file (jpg) the launcher downlo
 // the hub is asked once per process (GET /api/capabilities -> {"features": [...]}). Whatever it doesn't have keeps
 // using the normal emulation. A hub without that endpoint is an older classic-steam-hub, see legacy_features.
 namespace feature {
-    constexpr const char achievements[]   = "achievements";
-    constexpr const char leaderboards[]   = "leaderboards";
-    constexpr const char personas[]       = "personas";
-    constexpr const char webapi_tickets[] = "webapi-tickets";
-    constexpr const char inventory[]      = "inventory";
+    constexpr const char achievements[]      = "achievements";
+    constexpr const char leaderboards[]      = "leaderboards";
+    constexpr const char personas[]          = "personas";
+    constexpr const char session_tickets[]   = "session-tickets";
+    constexpr const char webapi_tickets[]    = "webapi-tickets";
+    constexpr const char encrypted_tickets[] = "encrypted-tickets";
+    constexpr const char inventory[]         = "inventory";
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)
@@ -64,6 +66,28 @@ void request_async(const std::string &feature, const std::string &method, const 
 // ok means a 2xx came back. Callers must lock whatever they touch inside done.
 void post_async(const std::string &feature, const std::string &path, const std::string &json_body,
                 std::function<void(bool ok, long status, const std::string &body)> done);
+
+// --- tickets of the real account ---
+
+std::string to_hex(const void *data, size_t size);
+
+// false when it isn't valid hex
+bool from_hex(const std::string &hex, std::vector<uint8_t> &out);
+
+struct Ticket {
+    uint32_t id = 0;              // the hub's, to cancel it
+    std::vector<uint8_t> data{};  // empty = no ticket
+};
+
+// reads a {"id", "ticket"} reply, no ticket if it isn't one
+Ticket parse_ticket(const Reply &reply);
+
+// Asks for a GetAuthSessionTicket ticket and waits for it, a few seconds at most: the game wants the bytes right away.
+// Don't call it with the global lock held if that can be avoided. No ticket when the hub has none to give.
+Ticket session_ticket(uint32_t appid);
+
+// tells the hub the game is done with a ticket. feature is session_tickets or webapi_tickets.
+void cancel_ticket(const std::string &feature, uint32_t appid, uint32_t id);
 
 // --- persona names of real steam accounts (shared by everything that needs "who is this steamid") ---
 

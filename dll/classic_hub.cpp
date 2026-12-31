@@ -279,6 +279,101 @@ void post_async(const std::string &feature, const std::string &path, const std::
     });
 }
 
+std::string to_hex(const void *data, size_t size)
+{
+    static const char digits[] = "0123456789ABCDEF";
+    const auto bytes = static_cast<const uint8_t *>(data);
+    std::string out{};
+    out.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        out += digits[bytes[i] >> 4];
+        out += digits[bytes[i] & 15];
+    }
+    return out;
+}
+
+bool from_hex(const std::string &hex, std::vector<uint8_t> &out)
+{
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    out.clear();
+    if (hex.size() % 2) return false;
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        int high = digit(hex[i]), low = digit(hex[i + 1]);
+        if (high < 0 || low < 0) {
+            out.clear();
+            return false;
+        }
+        out.push_back((uint8_t)(high << 4 | low));
+    }
+    return true;
+}
+
+Ticket parse_ticket(const Reply &reply)
+{
+    Ticket ticket{};
+    if (!reply.ok()) return ticket;
+    try {
+        const auto j = nlohmann::json::parse(reply.body);
+        ticket.id = j.value("id", 0u);
+        from_hex(j.at("ticket").get<std::string>(), ticket.data);
+    } catch (...) {
+        ticket.data.clear();
+    }
+    return ticket;
+}
+
+namespace {
+// webapi_tickets -> webapi-ticket, session_tickets -> session-ticket
+std::string ticket_path(const std::string &feature, uint32_t appid)
+{
+    return "/api/apps/" + std::to_string(appid) + "/" + feature.substr(0, feature.size() - 1);
+}
+}
+
+Ticket session_ticket(uint32_t appid)
+{
+    if (known_support(feature::session_tickets) == Support::no) return {};
+
+    struct Wait {
+        std::mutex mutex{};
+        std::condition_variable cv{};
+        bool done = false;
+        bool abandoned = false;
+        Ticket ticket{};
+    };
+    auto wait = std::make_shared<Wait>();
+    request_async(feature::session_tickets, "POST", ticket_path(feature::session_tickets, appid), "{}", 15, [wait, appid](const Reply &reply) {
+        auto ticket = parse_ticket(reply);
+        std::lock_guard<std::mutex> lock(wait->mutex);
+        if (wait->abandoned) {
+            // the game already got another one
+            if (!ticket.data.empty()) cancel_ticket(feature::session_tickets, appid, ticket.id);
+            return;
+        }
+        wait->ticket = std::move(ticket);
+        wait->done = true;
+        wait->cv.notify_all();
+    });
+
+    std::unique_lock<std::mutex> lock(wait->mutex);
+    if (!wait->cv.wait_for(lock, std::chrono::seconds(5), [&wait] { return wait->done; })) {
+        PRINT_DEBUG("hub: no session ticket in time");
+        wait->abandoned = true;
+        return {};
+    }
+    return wait->ticket;
+}
+
+void cancel_ticket(const std::string &feature, uint32_t appid, uint32_t id)
+{
+    post_async(feature, ticket_path(feature, appid) + "/" + std::to_string(id) + "/cancel", "{}", [](bool, long, const std::string &) {});
+}
+
 namespace {
 std::mutex names_mutex{};
 std::map<uint64_t, std::string> names{};   // nodes never move or get erased, so c_str() pointers stay valid

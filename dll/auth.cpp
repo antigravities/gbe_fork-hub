@@ -832,8 +832,35 @@ pBuffer += sizeof(v)
     return ticket_data;
 }
 
-HAuthTicket Auth_Manager::getTicket( void *pTicket, int cbMaxTicket, uint32 *pcbTicket )
+HAuthTicket Auth_Manager::getTicket( void *pTicket, int cbMaxTicket, uint32 *pcbTicket, const classic_hub::Ticket &real )
 {
+    if (real.data.size() >= STEAM_TICKET_MIN_SIZE && cbMaxTicket > 0 && real.data.size() <= (size_t)cbMaxTicket && pcbTicket) {
+        memcpy(pTicket, real.data.data(), real.data.size());
+        *pcbTicket = (uint32)real.data.size();
+
+        Auth_Data ticket_data{};
+        ticket_data.id = settings->get_local_steam_id();
+        ticket_data.number = generate_steam_ticket_id();
+        outbound.push_back(ticket_data);
+
+        Hub_Ticket hub_ticket{};
+        hub_ticket.feature = classic_hub::feature::session_tickets;
+        hub_ticket.id = real.id;
+        memcpy(&hub_ticket.number, real.data.data() + 0x08, sizeof(hub_ticket.number));
+        hub_tickets[(uint32)ticket_data.number] = hub_ticket;
+        PRINT_DEBUG("hub: session ticket %u is hub ticket %u (%zu bytes)", (uint32)ticket_data.number, real.id, real.data.size());
+
+        GetAuthSessionTicketResponse_t data{};
+        data.m_hAuthTicket = (HAuthTicket)ticket_data.number;
+        data.m_eResult = EResult::k_EResultOK;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
+        return data.m_hAuthTicket;
+    }
+    if (!real.data.empty()) {
+        PRINT_DEBUG("hub: a session ticket of %zu bytes doesn't fit in %i", real.data.size(), cbMaxTicket);
+        classic_hub::cancel_ticket(classic_hub::feature::session_tickets, settings->get_local_game_id().AppID(), real.id);
+    }
+
     if (settings->enable_new_app_ticket)
     {
         if (cbMaxTicket < STEAM_TICKET_MIN_SIZE_NEW) return k_HAuthTicketInvalid;
@@ -876,7 +903,7 @@ HAuthTicket Auth_Manager::getWebApiTicket( const char* pchIdentity )
     data.m_eResult = EResult::k_EResultOK;
     outbound.push_back(ticket_data);
     // started by the classic launcher: the real ticket comes from the hub, the callback fires when it's here
-    if (hub_webapi_ticket(data.m_hAuthTicket, pchIdentity)) return data.m_hAuthTicket;
+    if (hub_webapi_ticket(data, pchIdentity)) return data.m_hAuthTicket;
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), STEAM_TICKET_PROCESS_TIME);
 
     return data.m_hAuthTicket;
@@ -884,50 +911,49 @@ HAuthTicket Auth_Manager::getWebApiTicket( const char* pchIdentity )
 
 // asks the hub for a real GetAuthTicketForWebApi ticket of the steam account, so game backends that check it with
 // steam (Icy Tower's dailies and replays) accept it. If the hub can't make one, the game gets a failed callback
-// instead of gbe's made-up ticket, which those backends would reject anyway.
-bool Auth_Manager::hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity)
+// instead of gbe's made-up ticket, which those backends would reject anyway. A hub that doesn't do tickets at all
+// leaves the made-up one (emulated).
+bool Auth_Manager::hub_webapi_ticket(const GetTicketForWebApiResponse_t &emulated, const char *pchIdentity)
 {
-    if (!classic_hub::active()) return false;
+    using namespace classic_hub;
+    if (known_support(feature::webapi_tickets) == Support::no) return false;
 
     nlohmann::json req{ {"identity", pchIdentity ? pchIdentity : ""} };
     auto appid = settings->get_local_game_id().AppID();
     auto alive = hub_alive;
-    PRINT_DEBUG("classic hub: requesting web api ticket %u for '%s'", handle, pchIdentity ? pchIdentity : "");
-    classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(appid) + "/webapi-ticket", req.dump(),
-        [this, alive, handle, appid](bool ok, long status, const std::string &body) {
+    PRINT_DEBUG("hub: requesting web api ticket %u for '%s'", emulated.m_hAuthTicket, pchIdentity ? pchIdentity : "");
+    request_async(feature::webapi_tickets, "POST", "/api/apps/" + std::to_string(appid) + "/webapi-ticket", req.dump(), 15,
+        [this, alive, emulated, appid](const Reply &reply) {
             std::lock_guard<std::recursive_mutex> lock(global_mutex);
             if (!*alive) return;
 
-            GetTicketForWebApiResponse_t data{};
-            data.m_hAuthTicket = handle;
-            data.m_eResult = EResult::k_EResultFail;
+            auto handle = emulated.m_hAuthTicket;
+            auto ticket = parse_ticket(reply);
             bool cancelled = std::none_of(outbound.begin(), outbound.end(), [handle](Auth_Data const &a) { return a.number == handle; });
-            if (ok) {
-                try {
-                    auto j = nlohmann::json::parse(body);
-                    auto hex = j.at("ticket").get<std::string>();
-                    uint32 hub_id = j.value("id", 0u);
-                    if (cancelled) {
-                        // the game gave up on it before it arrived: let steam forget it too
-                        classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(appid) + "/webapi-ticket/" + std::to_string(hub_id) + "/cancel", "{}",
-                            [](bool, long, const std::string &) {});
-                        return;
-                    }
-                    if (hex.size() / 2 <= sizeof(data.m_rgubTicket) && hex.size() % 2 == 0) {
-                        for (size_t i = 0; i < hex.size() / 2; ++i)
-                            data.m_rgubTicket[i] = (uint8)std::stoul(hex.substr(i * 2, 2), nullptr, 16);
-                        data.m_cubTicket = (int)(hex.size() / 2);
-                        data.m_eResult = EResult::k_EResultOK;
-                        hub_webapi_tickets[handle] = hub_id;
-                        PRINT_DEBUG("classic hub: web api ticket %u is hub ticket %u (%i bytes)", handle, hub_id, data.m_cubTicket);
-                    }
-                } catch (...) {
-                    data.m_eResult = EResult::k_EResultFail;
-                }
+            if (cancelled) {
+                // the game gave up on it before it arrived: let steam forget it too
+                if (!ticket.data.empty()) cancel_ticket(feature::webapi_tickets, appid, ticket.id);
+                return;
             }
-            if (cancelled) return;
-            if (data.m_eResult != EResult::k_EResultOK)
-                PRINT_DEBUG("classic hub: web api ticket %u failed (%li)", handle, status);
+
+            GetTicketForWebApiResponse_t data{};
+            if (reply.support == Support::no) {
+                data = emulated;
+            } else if (!ticket.data.empty() && ticket.data.size() <= sizeof(data.m_rgubTicket)) {
+                memcpy(data.m_rgubTicket, ticket.data.data(), ticket.data.size());
+                data.m_cubTicket = (int)ticket.data.size();
+                data.m_eResult = EResult::k_EResultOK;
+                Hub_Ticket hub_ticket{};
+                hub_ticket.feature = feature::webapi_tickets;
+                hub_ticket.id = ticket.id;
+                hub_ticket.number = handle;
+                hub_tickets[handle] = hub_ticket;
+                PRINT_DEBUG("hub: web api ticket %u is hub ticket %u (%i bytes)", handle, ticket.id, data.m_cubTicket);
+            } else {
+                data.m_eResult = EResult::k_EResultFail;
+                PRINT_DEBUG("hub: web api ticket %u failed (%li)", handle, reply.status);
+            }
+            data.m_hAuthTicket = handle;
             callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
         });
     return true;
@@ -943,11 +969,12 @@ CSteamID Auth_Manager::fakeUser()
 
 void Auth_Manager::cancelTicket(uint32 number)
 {
-    auto hub_ticket = hub_webapi_tickets.find(number);
-    if (hub_ticket != hub_webapi_tickets.end()) {
-        classic_hub::post_async(classic_hub::feature::webapi_tickets, "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/webapi-ticket/" +
-            std::to_string(hub_ticket->second) + "/cancel", "{}", [](bool, long, const std::string &) {});
-        hub_webapi_tickets.erase(hub_ticket);
+    uint32 number_in_ticket = number;
+    auto hub_ticket = hub_tickets.find(number);
+    if (hub_ticket != hub_tickets.end()) {
+        classic_hub::cancel_ticket(hub_ticket->second.feature, settings->get_local_game_id().AppID(), hub_ticket->second.id);
+        number_in_ticket = hub_ticket->second.number;
+        hub_tickets.erase(hub_ticket);
     }
 
     auto ticket = std::find_if(outbound.begin(), outbound.end(), [&number](Auth_Data const& item) { return item.number == number; });
@@ -955,7 +982,7 @@ void Auth_Manager::cancelTicket(uint32 number)
         return;
 
     Auth_Ticket *auth_ticket = new Auth_Ticket();
-    auth_ticket->set_number(number);
+    auth_ticket->set_number(number_in_ticket);
     auth_ticket->set_type(Auth_Ticket::CANCEL);
     Common_Message msg;
     msg.set_source_id(settings->get_local_steam_id().ConvertToUint64());

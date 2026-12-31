@@ -23,6 +23,7 @@
 
 #include "base.h"
 #include "include.wrap.mbedtls.h"
+#include "classic_hub.h"
 
 #define STEAM_TICKET_MIN_SIZE  (4 + 8 + 8 + 4)
 #define STEAM_TICKET_MIN_SIZE_NEW 170
@@ -105,10 +106,15 @@ class Auth_Manager {
     std::vector<struct Auth_Data> inbound{};
     std::vector<struct Auth_Data> outbound{};
 
-    // classic hub: web api tickets come from the real account (gbe handle -> the hub's id, for cancel)
+    // hub: tickets that come from the real account (our handle -> what's needed to cancel them)
+    struct Hub_Ticket {
+        const char *feature{};
+        uint32 id{};     // the hub's
+        uint32 number{}; // session tickets: the number other players read from the ticket, see validateTicket
+    };
     std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
-    std::map<uint32, uint32> hub_webapi_tickets{};
-    bool hub_webapi_ticket(HAuthTicket handle, const char *pchIdentity);
+    std::map<uint32, Hub_Ticket> hub_tickets{};
+    bool hub_webapi_ticket(const GetTicketForWebApiResponse_t &emulated, const char *pchIdentity);
 
     void launch_callback(CSteamID id, EAuthSessionResponse resp, double delay=0);
     void launch_callback_gs_steam2(CSteamID steam_id, uint32_t user_id, bool approved);
@@ -121,7 +127,8 @@ public:
     Auth_Manager(class Settings *settings, class Networking *network, class SteamCallBacks *callbacks);
     ~Auth_Manager();
 
-    HAuthTicket getTicket( void *pTicket, int cbMaxTicket, uint32 *pcbTicket );
+    // real = a ticket from the hub, used instead of our own if it has data and fits
+    HAuthTicket getTicket( void *pTicket, int cbMaxTicket, uint32 *pcbTicket, const classic_hub::Ticket &real = {} );
     HAuthTicket getWebApiTicket( const char *pchIdentity );
     void cancelTicket(uint32 number);
 

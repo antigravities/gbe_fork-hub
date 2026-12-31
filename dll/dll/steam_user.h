@@ -56,6 +56,9 @@ public ISteamUser
     bool is_server{};
 
 	std::string encrypted_app_ticket{};
+    std::string hub_encrypted_app_ticket{}; // a real one, asked for by the game
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+    void make_encrypted_app_ticket(const std::string &user_data);
 	Auth_Manager *auth_manager{};
     VoiceChat* voicechat{};
     std::map<std::string, std::string> registry{};
