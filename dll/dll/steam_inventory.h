@@ -20,6 +20,12 @@
 
 #include "base.h" // For SteamItemDef_t
 
+// an item in a result that came from the hub (the real steam inventory)
+struct Hub_Inventory_Item {
+    SteamItemDetails_t details{};
+    std::map<std::string, std::string> properties{}; // everything steam said about it, for GetResultItemProperty
+};
+
 struct Steam_Inventory_Requests {
     double timeout = 0.1;
     bool done = false;
@@ -29,6 +35,11 @@ struct Steam_Inventory_Requests {
     std::chrono::system_clock::time_point time_created{};
 
     std::vector<SteamItemInstanceID_t> instance_ids{};
+
+    // the hub answers this one: it stays pending until the reply is in, then result/hub_items are filled in
+    bool from_hub = false;
+    EResult result = k_EResultOK;
+    std::vector<Hub_Inventory_Item> hub_items{};
 
     bool result_done() const;
 
@@ -61,11 +72,25 @@ private:
     bool call_definition_update{};
     bool item_definitions_loaded{};
 
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+    bool hub_definitions_loading{};
+    std::map<SteamItemInstanceID_t, SteamItemDetails_t> hub_known_items{}; // last seen, to describe items steam only names by id
+
     struct Steam_Inventory_Requests* new_inventory_result(bool full_query=true, const SteamItemInstanceID_t* pInstanceIDs = NULL, uint32 unCountInstanceIDs = 0);
     struct Steam_Inventory_Requests *get_inventory_result(SteamInventoryResult_t resultHandle);
 
     void read_items_db();
     void read_inventory_db();
+    bool consume_local_item(SteamItemInstanceID_t itemConsume, uint32 unQuantity);
+
+    bool use_hub() const;
+    void hub_load_definitions();
+    // starts a call to /api/apps/<appid>/inventory/<path> and returns the handle its result will show up under.
+    // without_hub finishes the request the normal way if the hub turns out not to do inventories; returning false fails it.
+    SteamInventoryResult_t hub_request(const std::string &method, const std::string &path, const nlohmann::json &body,
+                                       bool full_query, std::vector<SteamItemInstanceID_t> only_ids, std::function<bool()> without_hub);
+    void finish_hub_request(struct Steam_Inventory_Requests &request, EResult result);
+    std::string hub_localized_property(const std::string &property) const;
 
     static void run_every_runcb_cb(void *object);
 

@@ -16,6 +16,7 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_inventory.h"
+#include "dll/classic_hub.h"
 
 
 bool Steam_Inventory_Requests::result_done() const
@@ -78,6 +79,207 @@ void Steam_Inventory::read_inventory_db()
 }
 
 
+// --- real steam inventory through the hub ---
+
+namespace {
+
+// steam sends the ids as strings, they don't fit in a json number
+uint64 json_id(const nlohmann::json &j, const char *key)
+{
+    const auto &v = j.at(key);
+    if (v.is_string()) return std::stoull(v.get<std::string>());
+    return v.get<uint64>();
+}
+
+std::string json_text(const nlohmann::json &v)
+{
+    return v.is_string() ? v.get<std::string>() : v.dump();
+}
+
+Hub_Inventory_Item parse_hub_item(const nlohmann::json &j)
+{
+    Hub_Inventory_Item item{};
+    item.details.m_itemId = json_id(j, "itemid");
+    item.details.m_iDefinition = static_cast<SteamItemDef_t>(json_id(j, "itemdefid"));
+    item.details.m_unQuantity = static_cast<uint16>(std::min<uint64>(json_id(j, "quantity"), 0xFFFF));
+
+    // "state" is empty for a normal item, else words like "notrade" or "removed"
+    const auto state = j.contains("state") ? json_text(j["state"]) : std::string();
+    if (state.find("notrade") != std::string::npos) item.details.m_unFlags |= k_ESteamItemNoTrade;
+    if (state.find("removed") != std::string::npos) item.details.m_unFlags |= k_ESteamItemRemoved;
+    if (state.find("consumed") != std::string::npos) item.details.m_unFlags |= k_ESteamItemConsumed;
+    if (!item.details.m_unQuantity) item.details.m_unFlags |= k_ESteamItemRemoved;
+
+    for (auto it = j.begin(); it != j.end(); ++it) item.properties[it.key()] = json_text(it.value());
+    return item;
+}
+
+// strings the way the steam client hands them out: copy what fits, always terminated, size includes the terminator
+bool copy_property(const std::string &value, char *buffer, uint32 *size)
+{
+    if (!size) return false;
+    const uint32 needed = static_cast<uint32>(value.size()) + 1;
+    if (!buffer) {
+        *size = needed;
+        return true;
+    }
+    if (!*size) return false;
+    const uint32 copied = std::min(needed, *size);
+    memcpy(buffer, value.c_str(), copied);
+    buffer[copied - 1] = '\0';
+    *size = copied;
+    return true;
+}
+
+} // namespace
+
+bool Steam_Inventory::use_hub() const
+{
+    // unknown counts as yes: the request finds out, and falls back if the hub doesn't do inventories
+    return classic_hub::known_support(classic_hub::feature::inventory) != classic_hub::Support::no
+        && !settings->get_local_steam_id().BGameServerAccount();
+}
+
+void Steam_Inventory::finish_hub_request(struct Steam_Inventory_Requests &request, EResult result)
+{
+    request.result = result;
+    request.time_created = std::chrono::system_clock::now(); // the time the snapshot is from
+    request.done = true;
+
+    if (request.full_query && result == k_EResultOK) {
+        SteamInventoryFullUpdate_t data{};
+        data.m_handle = request.inventory_result;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    }
+
+    SteamInventoryResultReady_t data{};
+    data.m_handle = request.inventory_result;
+    data.m_result = result;
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+}
+
+SteamInventoryResult_t Steam_Inventory::hub_request(const std::string &method, const std::string &path, const nlohmann::json &body,
+                                                    bool full_query, std::vector<SteamItemInstanceID_t> only_ids, std::function<bool()> without_hub)
+{
+    auto request = new_inventory_result(full_query, only_ids.data(), static_cast<uint32>(only_ids.size()));
+    request->from_hub = true;
+    const auto handle = request->inventory_result;
+    hub_load_definitions();
+
+    auto alive = hub_alive;
+    const auto url = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/inventory/" + path;
+    // longer than the hub gives steam, so the hub gets to say what became of a call that uses up items
+    classic_hub::request_async(classic_hub::feature::inventory, method, url, method == "GET" ? std::string() : body.dump(), 60,
+        [this, alive, handle, without_hub](const classic_hub::Reply &reply) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            const bool no_inventory = reply.support == classic_hub::Support::no;
+            const bool done_locally = no_inventory && without_hub && without_hub();
+
+            // An empty list means "owns nothing" and games throw away saved items over it, so anything short of a
+            // complete answer from steam is reported as a failure.
+            EResult result = k_EResultFail;
+            std::vector<Hub_Inventory_Item> items{};
+            if (reply.ok()) {
+                try {
+                    auto j = nlohmann::json::parse(reply.body);
+                    result = static_cast<EResult>(j.at("result").get<int>());
+                    for (const auto &e : j.at("items")) items.push_back(parse_hub_item(e));
+                    for (const auto &e : j.value("removed", nlohmann::json::array())) {
+                        const SteamItemInstanceID_t id = e.is_string() ? std::stoull(e.get<std::string>()) : e.get<uint64>();
+                        auto listed = std::find_if(items.begin(), items.end(), [id](const Hub_Inventory_Item &i) { return i.details.m_itemId == id; });
+                        if (listed == items.end()) {
+                            Hub_Inventory_Item gone{};
+                            gone.details.m_itemId = id;
+                            auto known = hub_known_items.find(id);
+                            if (known != hub_known_items.end()) gone.details.m_iDefinition = known->second.m_iDefinition;
+                            items.push_back(gone);
+                            listed = items.end() - 1;
+                        }
+                        listed->details.m_unQuantity = 0;
+                        listed->details.m_unFlags |= k_ESteamItemRemoved;
+                    }
+                } catch (const std::exception &e) {
+                    PRINT_DEBUG("hub: bad inventory reply: %s", e.what());
+                    result = k_EResultFail;
+                    items.clear();
+                }
+            } else if (!no_inventory && (!reply.status || reply.status >= 500)) {
+                result = k_EResultServiceUnavailable;
+            }
+            if (result == k_EResultOK) {
+                for (const auto &i : items) {
+                    if (i.details.m_unFlags & k_ESteamItemRemoved) hub_known_items.erase(i.details.m_itemId);
+                    else hub_known_items[i.details.m_itemId] = i.details;
+                }
+            }
+
+            auto r = get_inventory_result(handle);
+            if (!r) return; // the game destroyed the handle already
+            if (done_locally) {
+                r->from_hub = false; // RunCallbacks finishes it
+                return;
+            }
+            if (!r->instance_ids.empty()) {
+                items.erase(std::remove_if(items.begin(), items.end(), [r](const Hub_Inventory_Item &i) {
+                    return std::find(r->instance_ids.begin(), r->instance_ids.end(), i.details.m_itemId) == r->instance_ids.end();
+                }), items.end());
+            }
+            r->hub_items = std::move(items);
+            finish_hub_request(*r, result);
+        });
+    return handle;
+}
+
+void Steam_Inventory::hub_load_definitions()
+{
+    if (item_definitions_loaded || hub_definitions_loading) return;
+    hub_definitions_loading = true;
+
+    auto alive = hub_alive;
+    classic_hub::request_async(classic_hub::feature::inventory, "GET",
+        "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/inventory/definitions", "", 60,
+        [this, alive](const classic_hub::Reply &reply) {
+            // big (alice's desktop adventure has 800 KB), so convert it before taking the lock
+            auto definitions = nlohmann::json::object();
+            bool complete = false;
+            if (reply.ok()) {
+                try {
+                    for (const auto &def : nlohmann::json::parse(reply.body)) {
+                        auto properties = nlohmann::json::object();
+                        for (auto it = def.begin(); it != def.end(); ++it) properties[it.key()] = json_text(it.value());
+                        definitions[std::to_string(json_id(def, "itemdefid"))] = std::move(properties);
+                    }
+                    complete = true;
+                } catch (const std::exception &e) {
+                    PRINT_DEBUG("hub: bad item definitions: %s", e.what());
+                }
+            }
+
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            hub_definitions_loading = false;
+            if (reply.support == classic_hub::Support::no) {
+                call_definition_update = true; // RunCallbacks loads the local ones
+                return;
+            }
+            if (!complete || item_definitions_loaded) return; // the game asks again
+
+            defined_items = std::move(definitions);
+            item_definitions_loaded = true;
+            SteamInventoryDefinitionUpdate_t data{};
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.05);
+        });
+}
+
+// steam returns "name" in the user's language when the definition has a "name_<language>"
+std::string Steam_Inventory::hub_localized_property(const std::string &property) const
+{
+    return property + "_" + settings->get_language();
+}
+
+
 void Steam_Inventory::run_every_runcb_cb(void *object)
 {
     // PRINT_DEBUG_ENTRY();
@@ -102,10 +304,15 @@ Steam_Inventory::Steam_Inventory(class Settings *settings, class SteamCallResult
     item_definitions_loaded(false)
 {
     this->run_every_runcb->add(&Steam_Inventory::run_every_runcb_cb, this);
+    classic_hub::prefetch_support();
 }
 
 Steam_Inventory::~Steam_Inventory()
 {
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false; // hub calls still in flight must not touch us
+    }
     this->run_every_runcb->remove(&Steam_Inventory::run_every_runcb_cb, this);
 }
 
@@ -133,7 +340,7 @@ EResult Steam_Inventory::GetResultStatus( SteamInventoryResult_t resultHandle )
     struct Steam_Inventory_Requests *request = get_inventory_result(resultHandle);
     if (!request) return k_EResultInvalidParam;
     if (!request->result_done()) return k_EResultPending;
-    return k_EResultOK;
+    return request->result;
 }
 
 
@@ -149,6 +356,16 @@ bool Steam_Inventory::GetResultItems( SteamInventoryResult_t resultHandle,
     struct Steam_Inventory_Requests *request = get_inventory_result(resultHandle);
     if (!request) return false;
     if (!request->result_done()) return false;
+    if (request->from_hub) {
+        if (request->result != k_EResultOK || !punOutItemsArraySize) return false;
+        const auto count = static_cast<uint32>(request->hub_items.size());
+        if (pOutItemsArray) {
+            if (*punOutItemsArraySize < count) return false; // never hand out part of a list as if it was all of it
+            for (uint32 i = 0; i < count; ++i) pOutItemsArray[i] = request->hub_items[i].details;
+        }
+        *punOutItemsArraySize = count;
+        return true;
+    }
     if (!inventory_loaded) return false;
 
     if (pOutItemsArray != nullptr)
@@ -224,10 +441,21 @@ bool Steam_Inventory::GetResultItemProperty( SteamInventoryResult_t resultHandle
                                     const char *pchPropertyName,
                                     STEAM_OUT_STRING_COUNT( punValueBufferSizeOut ) char *pchValueBuffer, uint32 *punValueBufferSizeOut )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%i [%u] %s", resultHandle, unItemIndex, pchPropertyName ? pchPropertyName : "(list)");
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    //TODO
-    return false;
+    //TODO local items don't have properties
+    struct Steam_Inventory_Requests *request = get_inventory_result(resultHandle);
+    if (!request || !request->result_done() || !request->from_hub || unItemIndex >= request->hub_items.size()) return false;
+
+    const auto &properties = request->hub_items[unItemIndex].properties;
+    if (!pchPropertyName) {
+        std::string names{};
+        for (const auto &p : properties) names += (names.empty() ? "" : ",") + p.first;
+        return copy_property(names, pchValueBuffer, punValueBufferSizeOut);
+    }
+    auto property = properties.find(pchPropertyName);
+    if (property == properties.end()) return false;
+    return copy_property(property->second, pchValueBuffer, punValueBufferSizeOut);
 }
 
 
@@ -287,6 +515,11 @@ bool Steam_Inventory::GetAllItems( SteamInventoryResult_t *pResultHandle )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        auto handle = hub_request("GET", "items", {}, true, {}, [] { return true; });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     struct Steam_Inventory_Requests* request = new_inventory_result();
 
     if (pResultHandle != nullptr)
@@ -309,6 +542,10 @@ bool Steam_Inventory::GetItemsByID( SteamInventoryResult_t *pResultHandle, STEAM
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (pResultHandle && use_hub() && pInstanceIDs && unCountInstanceIDs) {
+        *pResultHandle = hub_request("GET", "items", {}, false, { pInstanceIDs, pInstanceIDs + unCountInstanceIDs }, [] { return true; });
+        return true;
+    }
     if (pResultHandle) {
         struct Steam_Inventory_Requests *request = new_inventory_result(false, pInstanceIDs, unCountInstanceIDs);
         *pResultHandle = request->inventory_result;
@@ -423,6 +660,12 @@ bool Steam_Inventory::GrantPromoItems( SteamInventoryResult_t *pResultHandle )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        // no list = everything the user is eligible for
+        auto handle = hub_request("POST", "promo", { {"itemDefs", nlohmann::json::array()} }, false, {}, [] { return true; });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     struct Steam_Inventory_Requests* request = new_inventory_result(false);
 
     if (pResultHandle != nullptr)
@@ -440,6 +683,11 @@ bool Steam_Inventory::AddPromoItem( SteamInventoryResult_t *pResultHandle, Steam
     PRINT_DEBUG_ENTRY();
     //TODO
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        auto handle = hub_request("POST", "promo", { {"itemDefs", { itemDef }} }, false, {}, [] { return true; });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     struct Steam_Inventory_Requests* request = new_inventory_result(false);
 
     if (pResultHandle != nullptr)
@@ -452,6 +700,13 @@ bool Steam_Inventory::AddPromoItems( SteamInventoryResult_t *pResultHandle, STEA
     PRINT_DEBUG_ENTRY();
     //TODO
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        if (!pArrayItemDefs || !unArrayLength) return false; // an empty list would mean "all of them" to the hub
+        nlohmann::json defs = std::vector<SteamItemDef_t>(pArrayItemDefs, pArrayItemDefs + unArrayLength);
+        auto handle = hub_request("POST", "promo", { {"itemDefs", defs} }, false, {}, [] { return true; });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     struct Steam_Inventory_Requests* request = new_inventory_result(false);
 
     if (pResultHandle != nullptr)
@@ -460,15 +715,8 @@ bool Steam_Inventory::AddPromoItems( SteamInventoryResult_t *pResultHandle, STEA
 }
 
 
-// ConsumeItem() removes items from the inventory, permanently. They cannot be recovered.
-// Not for the faint of heart - if your game implements item removal at all, a high-friction
-// UI confirmation process is highly recommended.
-STEAM_METHOD_DESC(ConsumeItem() removes items from the inventory permanently.)
-bool Steam_Inventory::ConsumeItem( SteamInventoryResult_t *pResultHandle, SteamItemInstanceID_t itemConsume, uint32 unQuantity )
+bool Steam_Inventory::consume_local_item(SteamItemInstanceID_t itemConsume, uint32 unQuantity)
 {
-    PRINT_DEBUG("%llu %u", itemConsume, unQuantity);
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-
     auto it = user_items.find(std::to_string(itemConsume));
     if (it != user_items.end()) {
         try
@@ -488,6 +736,26 @@ bool Steam_Inventory::ConsumeItem( SteamInventoryResult_t *pResultHandle, SteamI
     } else {
         return false;
     }
+    return true;
+}
+
+// ConsumeItem() removes items from the inventory, permanently. They cannot be recovered.
+// Not for the faint of heart - if your game implements item removal at all, a high-friction
+// UI confirmation process is highly recommended.
+STEAM_METHOD_DESC(ConsumeItem() removes items from the inventory permanently.)
+bool Steam_Inventory::ConsumeItem( SteamInventoryResult_t *pResultHandle, SteamItemInstanceID_t itemConsume, uint32 unQuantity )
+{
+    PRINT_DEBUG("%llu %u", itemConsume, unQuantity);
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+
+    if (use_hub()) {
+        if (!unQuantity) return false;
+        auto handle = hub_request("POST", "consume", { {"itemId", std::to_string(itemConsume)}, {"quantity", unQuantity} }, false, {},
+            [this, itemConsume, unQuantity] { return consume_local_item(itemConsume, unQuantity); });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
+    if (!consume_local_item(itemConsume, unQuantity)) return false;
 
     struct Steam_Inventory_Requests* request = new_inventory_result(false, &itemConsume, 1);
 
@@ -510,8 +778,22 @@ bool Steam_Inventory::ExchangeItems( SteamInventoryResult_t *pResultHandle,
                             STEAM_ARRAY_COUNT(unArrayGenerateLength) const SteamItemDef_t *pArrayGenerate, STEAM_ARRAY_COUNT(unArrayGenerateLength) const uint32 *punArrayGenerateQuantity, uint32 unArrayGenerateLength,
                             STEAM_ARRAY_COUNT(unArrayDestroyLength) const SteamItemInstanceID_t *pArrayDestroy, STEAM_ARRAY_COUNT(unArrayDestroyLength) const uint32 *punArrayDestroyQuantity, uint32 unArrayDestroyLength )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("make %u kinds out of %u items", unArrayGenerateLength, unArrayDestroyLength);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        if (!pArrayGenerate || !unArrayGenerateLength || (unArrayDestroyLength && !pArrayDestroy)) return false;
+        auto generate = nlohmann::json::array();
+        auto destroy = nlohmann::json::array();
+        for (uint32 i = 0; i < unArrayGenerateLength; ++i) {
+            generate.push_back({ {"itemDef", pArrayGenerate[i]}, {"quantity", punArrayGenerateQuantity ? punArrayGenerateQuantity[i] : 1} });
+        }
+        for (uint32 i = 0; i < unArrayDestroyLength; ++i) {
+            destroy.push_back({ {"itemId", std::to_string(pArrayDestroy[i])}, {"quantity", punArrayDestroyQuantity ? punArrayDestroyQuantity[i] : 1} });
+        }
+        auto handle = hub_request("POST", "exchange", { {"generate", generate}, {"destroy", destroy} }, false, {}, nullptr);
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     return false;
 }
 
@@ -523,8 +805,17 @@ bool Steam_Inventory::ExchangeItems( SteamInventoryResult_t *pResultHandle,
 // two, pass k_SteamItemInstanceIDInvalid for itemIdDest and a new item will be generated.
 bool Steam_Inventory::TransferItemQuantity( SteamInventoryResult_t *pResultHandle, SteamItemInstanceID_t itemIdSource, uint32 unQuantity, SteamItemInstanceID_t itemIdDest )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%u of %llu to %llu", unQuantity, itemIdSource, itemIdDest);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        if (!unQuantity) return false;
+        nlohmann::json body{ {"source", std::to_string(itemIdSource)}, {"quantity", unQuantity} };
+        // no destination = split off a new stack
+        if (itemIdDest != k_SteamItemInstanceIDInvalid) body["dest"] = std::to_string(itemIdDest);
+        auto handle = hub_request("POST", "transfer", body, false, {}, nullptr);
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     return false;
 }
 
@@ -557,6 +848,11 @@ bool Steam_Inventory::TriggerItemDrop( SteamInventoryResult_t *pResultHandle, St
     PRINT_DEBUG("%p %i", pResultHandle, dropListDefinition);
     //TODO: if gameserver return false
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        auto handle = hub_request("POST", "drops/" + std::to_string(dropListDefinition), nlohmann::json::object(), false, {}, [] { return true; });
+        if (pResultHandle) *pResultHandle = handle;
+        return true;
+    }
     struct Steam_Inventory_Requests* request = new_inventory_result(false);
 
     if (pResultHandle != nullptr)
@@ -597,6 +893,10 @@ bool Steam_Inventory::LoadItemDefinitions()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (use_hub()) {
+        hub_load_definitions();
+        return true;
+    }
 
     if (!item_definitions_loaded)  {
         call_definition_update = true;
@@ -666,6 +966,10 @@ bool Steam_Inventory::GetItemDefinitionProperty( SteamItemDef_t iDefinition, con
             // Should I check for punValueBufferSizeOut == nullptr ?
             // Try to get the property
             auto attr = item.value().find(pchPropertyName);
+            if (use_hub()) {
+                auto localized = item.value().find(hub_localized_property(pchPropertyName));
+                if (localized != item.value().end()) attr = localized;
+            }
             if (attr != item.value().end())
             {
                 std::string val;
@@ -911,7 +1215,11 @@ bool Steam_Inventory::InspectItem( SteamInventoryResult_t *pResultHandle, const 
 
 void Steam_Inventory::RunCallbacks()
 {
-    if (call_definition_update || !inventory_requests.empty()) {
+    // requests the hub answers don't need the local files
+    const bool local_requests = std::any_of(inventory_requests.begin(), inventory_requests.end(),
+        [](const Steam_Inventory_Requests &r) { return !r.from_hub; });
+
+    if (call_definition_update || local_requests) {
         if (!item_definitions_loaded) {
             read_items_db();
             item_definitions_loaded = true;
@@ -925,7 +1233,7 @@ void Steam_Inventory::RunCallbacks()
         call_definition_update = false;
     }
 
-    if (!inventory_requests.empty() && !inventory_loaded) {
+    if (local_requests && !inventory_loaded) {
         read_inventory_db();
         inventory_loaded = true;
     }
@@ -934,7 +1242,7 @@ void Steam_Inventory::RunCallbacks()
     {
         std::chrono::system_clock::time_point now = std::chrono::system_clock::now();
         for (auto& r : inventory_requests) {
-            if (!r.done && std::chrono::duration_cast<std::chrono::duration<double>>(now - r.time_created).count() > r.timeout) {
+            if (!r.from_hub && !r.done && std::chrono::duration_cast<std::chrono::duration<double>>(now - r.time_created).count() > r.timeout) {
                 if (r.full_query) {
                     // SteamInventoryFullUpdate_t callbacks are triggered when GetAllItems
                     // successfully returns a result which is newer / fresher than the last
