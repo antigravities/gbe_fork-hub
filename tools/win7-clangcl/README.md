@@ -25,7 +25,7 @@ The win7 changes are one commit on top of that; this README is a second commit.
 
 ## 1. Packages (apt)
 
-The human installed these (sudo needs a password on this box):
+Needed packages:
 
 ```
 sudo apt install clang lld llvm cmake ninja-build 7zip build-essential uuid-dev

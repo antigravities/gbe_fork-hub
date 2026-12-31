@@ -1,3 +1,14 @@
+## About this repo
+
+This is [Detanup01/gbe_fork](https://github.com/Detanup01/gbe_fork) with two additions:
+
+- **A hub bridge.** The emulator can send some Steam calls to a small HTTP server, which makes them on a real Steam account. Without a server configured it behaves like normal gbe_fork. See [HUB.md](HUB.md).
+- **A Windows build from Linux** with clang-cl, which also runs on Windows 7. See [tools/win7-clangcl](tools/win7-clangcl/README.md).
+
+It's used by [GameNative](https://github.com/antigravities/GameNative) on Android and by a launcher for a Windows 7 PC. For anything else, use the original. The license is the same (LGPL 3.0, see [LICENSE](LICENSE)).
+
+---
+
 ## :large_orange_diamond: **This is a fork**
 Fork of https://gitlab.com/Mr_Goldberg/goldberg_emulator
 
