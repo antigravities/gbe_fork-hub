@@ -8,6 +8,8 @@
  *            sets a rich presence status, and writes down the friends in this game and every change of theirs
  *        relay_test profiles
  *            steam levels of us and all friends, and which of them have a nickname (only its length and a checksum)
+ *        relay_test global [days of history, default 3] [names of stats...]
+ *            how many players have each achievement, and stats added up over all players
  */
 #include <windows.h>
 #include <cstdio>
@@ -126,6 +128,43 @@ static void presence(ISteamFriends *friends, ISteamUser *me, DWORD seconds)
     }
 }
 
+static void global(ISteamUserStats *stats, int days, const std::vector<std::string> &names)
+{
+    char name[256]{};
+    float percent = -1, again = -1;
+    SAY("before asking: most achieved %d, first one's percentage known %d\n", stats->GetMostAchievedAchievementInfo(name, sizeof(name), &percent, nullptr),
+        (int)stats->GetAchievementAchievedPercent(stats->GetAchievementName(0), &percent));
+    GlobalAchievementPercentagesReady_t ready{};
+    bool answered = wait(stats->RequestGlobalAchievementPercentages(), ready);
+    SAY("percentages: answered %d, result %d, %u achievements in the game\n", (int)answered, (int)ready.m_eResult, stats->GetNumAchievements());
+    bool achieved = false;
+    for (int i = stats->GetMostAchievedAchievementInfo(name, sizeof(name), &percent, &achieved); i != -1;
+         i = stats->GetNextMostAchievedAchievementInfo(i, name, sizeof(name), &percent, &achieved)) {
+        const bool found = stats->GetAchievementAchievedPercent(name, &again);
+        SAY("percentage %s = %.1f%s%s\n", name, percent, achieved ? ", ours" : "", found && again == percent ? "" : ", DIFFERENT when asked by name");
+    }
+
+    GlobalStatsReceived_t received{};
+    answered = wait(stats->RequestGlobalStats(days), received);
+    SAY("global stats: answered %d, result %d\n", (int)answered, (int)received.m_eResult);
+    for (const auto &stat : names) {
+        int64 whole = 0, whole_days[60]{};
+        double real = 0, real_days[60]{};
+        if (stats->GetGlobalStat(stat.c_str(), &whole)) {
+            SAY("total %s = %lld", stat.c_str(), whole);
+            const int got = stats->GetGlobalStatHistory(stat.c_str(), whole_days, sizeof(whole_days));
+            for (int i = 0; i < got; ++i) SAY(" | %lld", whole_days[i]);
+        } else if (stats->GetGlobalStat(stat.c_str(), &real)) {
+            SAY("total %s = %.17g", stat.c_str(), real);
+            const int got = stats->GetGlobalStatHistory(stat.c_str(), real_days, sizeof(real_days));
+            for (int i = 0; i < got; ++i) SAY(" | %.17g", real_days[i]);
+        } else {
+            SAY("no total of %s", stat.c_str());
+        }
+        SAY("\n");
+    }
+}
+
 static std::vector<std::pair<CSteamID, int>> level_updates{};
 
 static void profiles(ISteamFriends *friends, ISteamUser *me)
@@ -200,6 +239,12 @@ int main(int argc, char **argv)
 
     if (argc > 1 && !strcmp(argv[1], "profiles")) {
         profiles(friends, client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION));
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "global")) {
+        global(stats, argc > 2 ? atoi(argv[2]) : 3, argc > 3 ? std::vector<std::string>(argv + 3, argv + argc) : std::vector<std::string>{});
         SAY("done\n");
         return 0;
     }

@@ -157,6 +157,22 @@ private:
     const Hub_User_Stats *find_hub_user_stats(CSteamID id) const;
     bool get_hub_user_stat(const Hub_User_Stats &user, const char *name, bool want_int, uint32 &raw) const;
 
+    // classic hub: numbers over all players, there once the game requested them
+    struct Hub_Achievement_Percentage {
+        std::string name{};
+        float percent{};
+    };
+    std::vector<Hub_Achievement_Percentage> hub_percentages{}; // most achieved first
+    struct Hub_Global_Stat {
+        bool is_int = true;
+        int64 total{};            // the bits of a double unless is_int, same for the days
+        std::vector<int64> days{}; // starts with today
+    };
+    std::map<std::string, Hub_Global_Stat> hub_global_stats{}; // by lower case name
+    int hub_percentage_info(size_t index, char *pchName, uint32 unNameBufLen, float *pflPercent, bool *pbAchieved);
+    const Hub_Global_Stat *find_hub_global_stat(const char *name, bool want_int) const;
+    int32 hub_global_stat_history(const char *name, bool want_int, void *data, uint32 size) const;
+
     std::map<uint64, Pending_User_Stats_Request> pending_user_stats_requests;
     std::map<uint64, Steam_User_Stats_Data> received_user_stats_data;
 

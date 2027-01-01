@@ -674,11 +674,58 @@ SteamAPICall_t Steam_User_Stats::RequestGlobalAchievementPercentages()
     GlobalAchievementPercentagesReady_t data{};
     data.m_eResult = EResult::k_EResultOK;
     data.m_nGameID = settings->get_local_game_id().ToUint64();
+
+    if (classic_hub::known_support(classic_hub::feature::achievement_percentages) != classic_hub::Support::no) {
+        const auto api = callback_results->reserveCallResult();
+        const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/achievement-percentages";
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::achievement_percentages, "GET", path, "", 25, [this, alive, api, data](const classic_hub::Reply &reply) mutable {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            if (reply.support != classic_hub::Support::no) { // else the made up ones have to do
+                data.m_eResult = EResult::k_EResultFail;
+                if (reply.ok()) {
+                    try {
+                        std::vector<Hub_Achievement_Percentage> got{};
+                        const auto json = nlohmann::json::parse(reply.body);
+                        for (const auto &e : json.at("achievements")) {
+                            got.push_back({ e.at("name").get<std::string>(), e.at("percent").get<float>() });
+                        }
+                        std::stable_sort(got.begin(), got.end(), [](const auto &a, const auto &b) { return a.percent > b.percent; });
+                        hub_percentages = std::move(got);
+                        data.m_eResult = EResult::k_EResultOK;
+                    } catch (...) {}
+                }
+            }
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
+
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;
 }
 
+
+int Steam_User_Stats::hub_percentage_info(size_t index, char *pchName, uint32 unNameBufLen, float *pflPercent, bool *pbAchieved)
+{
+    if (index >= hub_percentages.size()) return -1;
+    const auto &achievement = hub_percentages[index];
+    if (pchName && unNameBufLen) {
+        memset(pchName, 0, unNameBufLen);
+        achievement.name.copy(pchName, unNameBufLen - 1);
+    }
+    if (pflPercent) *pflPercent = achievement.percent;
+    if (pbAchieved) {
+        bool achieved = false;
+        GetAchievement(achievement.name.c_str(), &achieved);
+        *pbAchieved = achieved;
+    }
+    return static_cast<int>(index);
+}
 
 // Get the info on the most achieved achievement for the game, returns an iterator index you can use to fetch
 // the next most achieved afterwards.  Will return -1 if there is no data on achievement 
@@ -688,6 +735,9 @@ int Steam_User_Stats::GetMostAchievedAchievementInfo( char *pchName, uint32 unNa
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (!pchName) return -1;
+    if (classic_hub::known_support(classic_hub::feature::achievement_percentages) != classic_hub::Support::no) {
+        return hub_percentage_info(0, pchName, unNameBufLen, pflPercent, pbAchieved);
+    }
 
     std::string name(GetAchievementName(0));
     if (name.empty()) return -1;
@@ -716,6 +766,9 @@ int Steam_User_Stats::GetNextMostAchievedAchievementInfo( int iIteratorPrevious,
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (iIteratorPrevious < 0) return -1;
+    if (classic_hub::known_support(classic_hub::feature::achievement_percentages) != classic_hub::Support::no) {
+        return hub_percentage_info(static_cast<size_t>(iIteratorPrevious) + 1, pchName, unNameBufLen, pflPercent, pbAchieved);
+    }
     
     unsigned iIteratorCurrent = static_cast<unsigned>(iIteratorPrevious + 1);
     if (iIteratorCurrent >= defined_achievements.size()) return -1;
@@ -746,6 +799,15 @@ bool Steam_User_Stats::GetAchievementAchievedPercent( const char *pchName, float
 {
     PRINT_DEBUG("'%s'", pchName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!pchName) return false;
+    if (classic_hub::known_support(classic_hub::feature::achievement_percentages) != classic_hub::Support::no) {
+        for (const auto &achievement : hub_percentages) {
+            if (!common_helpers::str_cmp_insensitive(achievement.name, pchName)) continue;
+            if (pflPercent) *pflPercent = achievement.percent;
+            return true;
+        }
+        return false; // like real steam before they were requested
+    }
 
     auto it = defined_achievements_find(pchName);
     if (defined_achievements.end() == it) return false;

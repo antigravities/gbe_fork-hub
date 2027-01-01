@@ -46,6 +46,8 @@ namespace feature {
     constexpr const char rich_presence[]     = "rich-presence";   // the account's, and its friends'
     constexpr const char steam_levels[]      = "steam-levels";
     constexpr const char nicknames[]         = "nicknames";       // the ones the account gave other players
+    constexpr const char achievement_percentages[] = "achievement-percentages"; // how many players have each one
+    constexpr const char global_stats[]      = "global-stats";    // stats added up over all players
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)

@@ -782,18 +782,74 @@ SteamAPICall_t Steam_User_Stats::RequestGlobalStats( int nHistoryDays )
     GlobalStatsReceived_t data{};
     data.m_nGameID = settings->get_local_game_id().ToUint64();
     data.m_eResult = k_EResultOK;
+
+    if (classic_hub::known_support(classic_hub::feature::global_stats) != classic_hub::Support::no) {
+        const auto api = callback_results->reserveCallResult();
+        const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/global-stats?days=" + std::to_string(std::max(nHistoryDays, 0));
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::global_stats, "GET", path, "", 25, [this, alive, api, data](const classic_hub::Reply &reply) mutable {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            if (reply.support != classic_hub::Support::no) { // else the configured ones have to do
+                data.m_eResult = k_EResultFail;
+                if (reply.ok()) {
+                    try {
+                        std::map<std::string, Hub_Global_Stat> got{};
+                        const auto json = nlohmann::json::parse(reply.body);
+                        for (const auto &e : json.at("stats")) {
+                            Hub_Global_Stat stat{};
+                            stat.is_int = e.at("type").get<int>() == 1;
+                            stat.total = std::stoll(e.at("total").get<std::string>());
+                            for (const auto &day : e.at("days")) stat.days.push_back(std::stoll(day.get<std::string>()));
+                            got[common_helpers::to_lower(e.at("name").get<std::string>())] = std::move(stat);
+                        }
+                        const auto result = static_cast<EResult>(json.at("result").get<int>());
+                        if (result == k_EResultOK) hub_global_stats = std::move(got);
+                        data.m_eResult = result;
+                    } catch (...) {}
+                }
+            }
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
+
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;
 }
 
 
+const Steam_User_Stats::Hub_Global_Stat *Steam_User_Stats::find_hub_global_stat(const char *name, bool want_int) const
+{
+    if (!name) return nullptr;
+    auto stat = hub_global_stats.find(common_helpers::to_lower(name));
+    return hub_global_stats.end() == stat || stat->second.is_int != want_int ? nullptr : &stat->second;
+}
+
+int32 Steam_User_Stats::hub_global_stat_history(const char *name, bool want_int, void *data, uint32 size) const
+{
+    const auto stat = find_hub_global_stat(name, want_int);
+    if (!stat || !data) return 0;
+    const auto count = std::min(stat->days.size(), size / sizeof(int64));
+    if (count) memcpy(data, stat->days.data(), count * sizeof(int64));
+    return static_cast<int32>(count);
+}
+
 // Gets the lifetime totals for an aggregated stat
 bool Steam_User_Stats::GetGlobalStat( const char *pchStatName, int64 *pData )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("'%s'", pchStatName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (!pchStatName) return false;
+    if (classic_hub::known_support(classic_hub::feature::global_stats) != classic_hub::Support::no) {
+        const auto stat = find_hub_global_stat(pchStatName, true);
+        if (!stat) return false;
+        if (pData) memcpy(pData, &stat->total, sizeof(*pData));
+        return true;
+    }
     std::string stat_name = common_helpers::to_lower(pchStatName);
     const auto &stats_config = settings->getStats();
     auto stats_data = stats_config.find(stat_name);
@@ -810,9 +866,15 @@ bool Steam_User_Stats::GetGlobalStat( const char *pchStatName, int64 *pData )
 
 bool Steam_User_Stats::GetGlobalStat( const char *pchStatName, double *pData )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("'%s'", pchStatName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (!pchStatName) return false;
+    if (classic_hub::known_support(classic_hub::feature::global_stats) != classic_hub::Support::no) {
+        const auto stat = find_hub_global_stat(pchStatName, false);
+        if (!stat) return false;
+        if (pData) memcpy(pData, &stat->total, sizeof(*pData));
+        return true;
+    }
     std::string stat_name = common_helpers::to_lower(pchStatName);
     const auto &stats_config = settings->getStats();
     auto stats_data = stats_config.find(stat_name);
@@ -834,16 +896,16 @@ bool Steam_User_Stats::GetGlobalStat( const char *pchStatName, double *pData )
 // elements actually set.
 int32 Steam_User_Stats::GetGlobalStatHistory( const char *pchStatName, STEAM_ARRAY_COUNT(cubData) int64 *pData, uint32 cubData )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("'%s'", pchStatName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 0;
+    return hub_global_stat_history(pchStatName, true, pData, cubData);
 }
 
 int32 Steam_User_Stats::GetGlobalStatHistory( const char *pchStatName, STEAM_ARRAY_COUNT(cubData) double *pData, uint32 cubData )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("'%s'", pchStatName);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 0;
+    return hub_global_stat_history(pchStatName, false, pData, cubData);
 }
 
 
