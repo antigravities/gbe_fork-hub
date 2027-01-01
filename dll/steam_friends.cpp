@@ -27,6 +27,11 @@ constexpr const std::chrono::seconds HUB_FRIENDS_RETRY{ 5 };
 // how long a game that reads the list before it's there has to wait, once
 constexpr const std::chrono::seconds HUB_FRIENDS_WAIT{ 3 };
 constexpr const size_t HUB_AVATARS_AT_ONCE = 4;
+// how often friends in this game are asked about, and how soon ours can be sent again (after a failure)
+constexpr const std::chrono::seconds HUB_PRESENCE_INTERVAL{ 10 };
+constexpr const std::chrono::seconds HUB_PRESENCE_SEND_INTERVAL{ 1 };
+constexpr const std::chrono::seconds HUB_PRESENCE_SEND_RETRY{ 5 };
+constexpr const size_t HUB_PRESENCE_MAX_PLAYERS = 200; // in one request
 
 
 Friend* Steam_Friends::find_friend(CSteamID id)
@@ -238,6 +243,129 @@ void Steam_Friends::take_hub_avatars()
         persona_change(CSteamID(avatar.id), k_EPersonaChangeAvatar);
     }
     if (!loaded.empty()) ask_hub_avatars();
+}
+
+// Steam takes the whole set at once. Games change several keys in a row, this runs after all of them.
+void Steam_Friends::send_hub_presence()
+{
+    bool failed = false;
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        if (hub_inbox->presence_sending) return;
+        failed = hub_inbox->presence_send_failed;
+    }
+    if (failed) hub_presence_changed = true;
+    if (!hub_presence_changed || classic_hub::known_support(classic_hub::feature::rich_presence) == classic_hub::Support::no) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - hub_presence_last_send < (failed ? HUB_PRESENCE_SEND_RETRY : HUB_PRESENCE_SEND_INTERVAL)) return;
+    hub_presence_last_send = now;
+    hub_presence_changed = false;
+
+    auto values = nlohmann::json::object();
+    for (const auto &entry : us.rich_presence()) {
+        if (values.size() >= k_cchMaxRichPresenceKeys) break;
+        // steam wouldn't have taken these from the game
+        if (entry.first.empty() || entry.first.size() >= k_cchMaxRichPresenceKeyLength || entry.second.size() >= k_cchMaxRichPresenceValueLength) continue;
+        values[entry.first] = entry.second;
+    }
+    // games can set anything, and broken utf-8 would throw
+    const auto body = nlohmann::json{ {"values", values} }.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+
+    auto inbox = hub_inbox;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        inbox->presence_sending = true;
+        inbox->presence_send_failed = false;
+    }
+    const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/rich-presence";
+    classic_hub::request_async(classic_hub::feature::rich_presence, "POST", path, body, 15, [inbox](const classic_hub::Reply &reply) {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        inbox->presence_sending = false;
+        // a 4xx won't get better by trying again
+        inbox->presence_send_failed = !reply.ok() && reply.support != classic_hub::Support::no && !(reply.status >= 400 && reply.status < 500);
+    });
+}
+
+void Steam_Friends::ask_hub_presence()
+{
+    if (classic_hub::known_support(classic_hub::feature::rich_presence) == classic_hub::Support::no) return;
+    // a game that asks for someone doesn't have to wait for the next round, but it can't flood steam either
+    const auto since = std::chrono::steady_clock::now() - hub_presence_last_ask;
+    if (since < (hub_presence_wanted.empty() ? HUB_PRESENCE_INTERVAL : HUB_PRESENCE_SEND_INTERVAL)) return;
+
+    // steam only has it for people in the same game. The ones we have something of are in here to notice that they left.
+    std::set<uint64> ids(hub_presence_wanted);
+    for (const auto &f : hub_friends) {
+        if (f.game_id && CGameID(f.game_id).AppID() == settings->get_local_game_id().AppID()) ids.insert(f.id);
+    }
+    for (const auto &known : hub_presence) ids.insert(known.first);
+    if (ids.empty()) return;
+
+    auto inbox = hub_inbox;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (inbox->presence_asking || inbox->have_presence) return;
+        inbox->presence_asking = true;
+    }
+    hub_presence_last_ask = std::chrono::steady_clock::now();
+    hub_presence_asked.assign(ids.begin(), ids.end());
+    if (hub_presence_asked.size() > HUB_PRESENCE_MAX_PLAYERS) hub_presence_asked.resize(HUB_PRESENCE_MAX_PLAYERS);
+
+    const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/rich-presence/friends";
+    const auto body = nlohmann::json{ {"ids", hub_presence_asked} }.dump();
+    classic_hub::request_async(classic_hub::feature::rich_presence, "POST", path, body, 15, [inbox](const classic_hub::Reply &reply) {
+        std::map<uint64, std::map<std::string, std::string>> presence{};
+        bool ok = reply.ok();
+        if (ok) {
+            try {
+                const auto json = nlohmann::json::parse(reply.body);
+                for (const auto &e : json.at("friends")) {
+                    presence[e.at("steamId").get<uint64_t>()] = e.at("values").get<std::map<std::string, std::string>>();
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        inbox->presence = std::move(presence);
+        inbox->presence_ok = ok;
+        inbox->have_presence = true;
+        inbox->presence_asking = false;
+    });
+}
+
+void Steam_Friends::take_hub_presence()
+{
+    std::map<uint64, std::map<std::string, std::string>> presence{};
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        if (!hub_inbox->have_presence) return;
+        hub_inbox->have_presence = false;
+        presence.swap(hub_inbox->presence);
+        if (!hub_inbox->presence_ok) {
+            hub_presence_asked.clear();
+            // what the game wanted stays wanted, but not right away
+            hub_presence_last_ask = std::chrono::steady_clock::now() + HUB_PRESENCE_INTERVAL - HUB_PRESENCE_SEND_INTERVAL;
+            return;
+        }
+    }
+    std::vector<uint64> changed{};
+    for (const auto id : hub_presence_asked) {
+        auto now = presence.find(id);
+        auto before = hub_presence.find(id);
+        bool different = false;
+        if (presence.end() == now || now->second.empty()) {
+            different = hub_presence.end() != before;
+            if (different) hub_presence.erase(before);
+        } else {
+            different = hub_presence.end() == before || before->second != now->second;
+            if (different) hub_presence[id] = std::move(now->second);
+        }
+        if (hub_presence_wanted.erase(id) || different) changed.push_back(id);
+    }
+    hub_presence_asked.clear();
+    PRINT_DEBUG("rich presence of %zu friends from the hub, %zu changed", hub_presence.size(), changed.size());
+    for (const auto id : changed) rich_presence_updated(CSteamID(id), settings->get_local_game_id().AppID());
 }
 
 void Steam_Friends::persona_change(CSteamID id, EPersonaChange flags)
@@ -1305,16 +1433,19 @@ bool Steam_Friends::SetRichPresence( const char *pchKey, const char *pchValue )
 {
     PRINT_DEBUG("%s %s", pchKey, pchValue ? pchValue : "NULL");
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (pchValue) {
+    if (!pchKey) return false;
+    if (pchValue && pchValue[0]) {
         auto prev_value = (*us.mutable_rich_presence()).find(pchKey);
         if (prev_value == (*us.mutable_rich_presence()).end() || prev_value->second != pchValue) {
             (*us.mutable_rich_presence())[pchKey] = pchValue;
+            hub_presence_changed = true;
             resend_friend_data();
         }
     } else {
         auto to_remove = us.mutable_rich_presence()->find(pchKey);
         if (to_remove != us.mutable_rich_presence()->end()) {
             us.mutable_rich_presence()->erase(to_remove);
+            hub_presence_changed = true;
             resend_friend_data();
         }
     }
@@ -1326,6 +1457,7 @@ void Steam_Friends::ClearRichPresence()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!us.rich_presence().empty()) hub_presence_changed = true;
     us.mutable_rich_presence()->clear();
     resend_friend_data();
     
@@ -1347,6 +1479,12 @@ const char* Steam_Friends::get_friend_rich_presence_silent( CSteamID steamIDFrie
     if (f && is_appid_compatible(f)) {
         auto result = f->rich_presence().find(pchKey);
         if (result != f->rich_presence().end()) value = result->second.c_str();
+    } else if (!f) {
+        auto real = hub_presence.find(steamIDFriend.ConvertToUint64());
+        if (real != hub_presence.end()) {
+            auto result = real->second.find(pchKey);
+            if (result != real->second.end()) value = result->second.c_str();
+        }
     }
 
     return value;
@@ -1376,7 +1514,12 @@ int Steam_Friends::GetFriendRichPresenceKeyCount( CSteamID steamIDFriend )
         f = find_friend(steamIDFriend);
     }
 
-    if (f && is_appid_compatible(f)) num = static_cast<int>(f->rich_presence().size());
+    if (f && is_appid_compatible(f)) {
+        num = static_cast<int>(f->rich_presence().size());
+    } else if (!f) {
+        auto real = hub_presence.find(steamIDFriend.ConvertToUint64());
+        if (real != hub_presence.end()) num = static_cast<int>(real->second.size());
+    }
     
     return num;
 }
@@ -1398,8 +1541,12 @@ const char* Steam_Friends::GetFriendRichPresenceKeyByIndex( CSteamID steamIDFrie
         auto friend_data = f->rich_presence().begin();
         for (int i = 0; i < iKey; ++i) ++friend_data;
         key = friend_data->first.c_str();
+    } else if (iKey >= 0 && !f) {
+        auto real = hub_presence.find(steamIDFriend.ConvertToUint64());
+        if (real != hub_presence.end() && real->second.size() > static_cast<size_t>(iKey)) {
+            key = std::next(real->second.begin(), iKey)->first.c_str();
+        }
     }
-
     
     return key;
 }
@@ -1410,8 +1557,14 @@ void Steam_Friends::RequestFriendRichPresence( CSteamID steamIDFriend )
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     Friend *f = find_friend(steamIDFriend);
-    if (f) rich_presence_updated(steamIDFriend, settings->get_local_game_id().AppID());
-    
+    if (f) {
+        rich_presence_updated(steamIDFriend, settings->get_local_game_id().AppID());
+    } else if (steamIDFriend.BIndividualAccount() && steamIDFriend != settings->get_local_steam_id() && classic_hub::active()) {
+        // the callback comes with the answer
+        if (classic_hub::known_support(classic_hub::feature::rich_presence) != classic_hub::Support::no) {
+            hub_presence_wanted.insert(steamIDFriend.ConvertToUint64());
+        }
+    }
 }
 
 
@@ -1732,6 +1885,9 @@ void Steam_Friends::RunCallbacks()
     if (classic_hub::active()) {
         take_hub_friends();
         take_hub_avatars();
+        take_hub_presence();
+        ask_hub_presence();
+        send_hub_presence();
         if (std::chrono::steady_clock::now() - hub_last_ask >= (hub_list_loaded ? HUB_FRIENDS_INTERVAL : HUB_FRIENDS_RETRY)) ask_hub_friends();
     }
 }

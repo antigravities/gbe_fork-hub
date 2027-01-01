@@ -4,6 +4,8 @@
  * the steamclient dll the same way steam_api does, and the hub answers for the app id it was started with.
  *
  * usage: relay_test [max friends, default 20] [names of stats to read for each of them...]
+ *        relay_test presence [seconds, default 60]
+ *            sets a rich presence status, and writes down the friends in this game and every change of theirs
  */
 #include <windows.h>
 #include <cstdio>
@@ -37,10 +39,15 @@ static ISteamUtils *utils = nullptr;
 static bool (*get_callback)(HSteamPipe, CallbackMsg_t *) = nullptr;
 static void (*free_callback)(HSteamPipe) = nullptr;
 
+static void (*on_callback)(const CallbackMsg_t &) = nullptr;
+
 static void pump()
 {
     CallbackMsg_t msg{};
-    while (get_callback(steam_pipe, &msg)) free_callback(steam_pipe);
+    while (get_callback(steam_pipe, &msg)) {
+        if (on_callback) on_callback(msg);
+        free_callback(steam_pipe);
+    }
 }
 
 // false when there was no answer in time
@@ -55,6 +62,66 @@ static bool wait(SteamAPICall_t call, T &result, DWORD timeout_ms = 30000)
         Sleep(20);
     }
     return utils->GetAPICallResult(call, &result, sizeof(result), T::k_iCallback, &failed) && !failed;
+}
+
+static ISteamFriends *presence_friends = nullptr;
+static DWORD presence_start = 0;
+
+static void say_presence(CSteamID id)
+{
+    const int keys = presence_friends->GetFriendRichPresenceKeyCount(id);
+    SAY("%6.1f s ..%03llu has %d keys", (GetTickCount() - presence_start) / 1000.0, id.ConvertToUint64() % 1000, keys);
+    for (int i = 0; i < keys; ++i) {
+        const std::string key = presence_friends->GetFriendRichPresenceKeyByIndex(id, i);
+        SAY(", %s = '%s'", key.c_str(), presence_friends->GetFriendRichPresence(id, key.c_str()));
+    }
+    SAY("\n");
+}
+
+static void presence(ISteamFriends *friends, ISteamUser *me, DWORD seconds)
+{
+    presence_friends = friends;
+    presence_start = GetTickCount();
+    on_callback = [](const CallbackMsg_t &msg) {
+        if (msg.m_iCallback == FriendRichPresenceUpdate_t::k_iCallback) {
+            const auto update = (const FriendRichPresenceUpdate_t *)msg.m_pubParam;
+            SAY("update for app %u: ", update->m_nAppID);
+            say_presence(update->m_steamIDFriend);
+        }
+    };
+    friends->SetRichPresence("status", "relay_test is running");
+    friends->SetRichPresence("empty", "");
+    friends->SetRichPresence("broken", "\xff\xfe");
+    SAY("ours: ");
+    say_presence(me->GetSteamID());
+
+    const int count = friends->GetFriendCount(k_EFriendFlagImmediate);
+    int here = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto id = friends->GetFriendByIndex(i, k_EFriendFlagImmediate);
+        FriendGameInfo_t game{};
+        if (friends->GetFriendGamePlayed(id, &game) && game.m_gameID.AppID() == utils->GetAppID()) {
+            ++here;
+            say_presence(id);
+        }
+    }
+    SAY("%d friends, %d in this game\n", count, here);
+    if (count) {
+        const auto asked = friends->GetFriendByIndex(0, k_EFriendFlagImmediate);
+        friends->RequestFriendRichPresence(asked);
+        SAY("asked for ..%03llu\n", asked.ConvertToUint64() % 1000);
+    }
+    bool second = false;
+    while (GetTickCount() - presence_start < seconds * 1000) {
+        pump();
+        if (!second && GetTickCount() - presence_start > seconds * 500) {
+            second = true;
+            friends->ClearRichPresence();
+            friends->SetRichPresence("status", "second status");
+            SAY("%6.1f s changed our status\n", (GetTickCount() - presence_start) / 1000.0);
+        }
+        Sleep(50);
+    }
 }
 
 int main(int argc, char **argv)
@@ -83,6 +150,13 @@ int main(int argc, char **argv)
     const auto stats = client->GetISteamUserStats(user, steam_pipe, STEAMUSERSTATS_INTERFACE_VERSION);
     if (!utils || !friends || !stats) { SAY("missing interfaces\n"); return 1; }
     SAY("app %u\n", utils->GetAppID());
+
+    if (argc > 1 && !strcmp(argv[1], "presence")) {
+        const auto me = client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION);
+        presence(friends, me, argc > 2 ? atoi(argv[2]) : 60);
+        SAY("done\n");
+        return 0;
+    }
 
     NumberOfCurrentPlayers_t players{};
     const bool counted = wait(stats->GetNumberOfCurrentPlayers(), players);

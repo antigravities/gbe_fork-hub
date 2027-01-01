@@ -49,6 +49,13 @@ struct Hub_Friends_Inbox {
     std::vector<Hub_Friend> list{};
     std::set<uint64> new_names{};
     std::vector<Avatar> avatars{};
+
+    bool presence_sending{};
+    bool presence_send_failed{};
+    bool presence_asking{};
+    bool have_presence{};
+    bool presence_ok{};
+    std::map<uint64, std::map<std::string, std::string>> presence{}; // the friends who have any
 };
 
 class Steam_Friends : 
@@ -104,6 +111,14 @@ public ISteamFriends
     std::deque<uint64> hub_avatar_queue{}; // not asked for yet
     size_t hub_avatars_loading{};
 
+    // rich presence of real friends in this game. Changes only while the game runs callbacks.
+    std::map<uint64, std::map<std::string, std::string>> hub_presence{};
+    std::set<uint64> hub_presence_wanted{}; // the game asked for these and waits for a callback
+    std::vector<uint64> hub_presence_asked{}; // what the current request is about
+    std::chrono::steady_clock::time_point hub_presence_last_ask{};
+    bool hub_presence_changed{}; // ours isn't on steam yet
+    std::chrono::steady_clock::time_point hub_presence_last_send{};
+
     Friend *find_friend(CSteamID id);
 
     const Hub_Friend *find_hub_friend(CSteamID id);
@@ -118,6 +133,10 @@ public ISteamFriends
     void take_hub_avatars();
 
     void ask_hub_avatars();
+
+    void send_hub_presence();
+    void ask_hub_presence();
+    void take_hub_presence();
 
     // Asks for an account's real picture. True while it's on its way; after that it's in avatars, or the hub has none and
     // the normal avatars have to do.

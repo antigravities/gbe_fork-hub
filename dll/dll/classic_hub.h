@@ -43,6 +43,7 @@ namespace feature {
     constexpr const char friends[]           = "friends";
     constexpr const char user_stats[]        = "user-stats";      // stats and achievements of other players
     constexpr const char current_players[]   = "current-players"; // how many people play the game right now
+    constexpr const char rich_presence[]     = "rich-presence";   // the account's, and its friends'
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)
