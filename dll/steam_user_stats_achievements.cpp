@@ -633,7 +633,7 @@ bool Steam_User_Stats::GetUserAchievement( CSteamID steamIDUser, const char *pch
         return GetAchievement(pchName, pbAchieved);
     }
 
-    return false;
+    return GetUserAchievementAndUnlockTime(steamIDUser, pchName, pbAchieved, nullptr);
 }
 
 // See notes for GetAchievementAndUnlockTime above
@@ -647,7 +647,18 @@ bool Steam_User_Stats::GetUserAchievementAndUnlockTime( CSteamID steamIDUser, co
     if (steamIDUser == settings->get_local_steam_id()) {
         return GetAchievementAndUnlockTime(pchName, pbAchieved, punUnlockTime);
     }
-    return false;
+
+    const auto user = find_hub_user_stats(steamIDUser);
+    if (!user) return false;
+
+    auto unlocked = user->achievements.find(common_helpers::to_lower(pchName));
+    const bool achieved = user->achievements.end() != unlocked;
+    // the hub only sends the unlocked ones, so anything else has to be a real achievement to count as locked
+    if (!achieved && defined_achievements_find(pchName) == defined_achievements.end()) return false;
+
+    if (pbAchieved) *pbAchieved = achieved;
+    if (punUnlockTime) *punUnlockTime = achieved ? unlocked->second : 0;
+    return true;
 }
 
 

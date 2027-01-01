@@ -18,8 +18,10 @@
 #ifndef __INCLUDED_STEAM_USER_STATS_H__
 #define __INCLUDED_STEAM_USER_STATS_H__
 
+#include <deque>
 #include <limits>
 #include "base.h"
+#include "classic_hub.h"
 #include "overlay/steam_overlay.h"
 
 struct Steam_Leaderboard_Entry {
@@ -133,6 +135,27 @@ private:
     bool hub_find_leaderboard(const std::string &name, bool create, ELeaderboardSortMethod sort, ELeaderboardDisplayType display, SteamAPICall_t api);
     void local_find_leaderboard(const std::string &name, LeaderboardFindResult_t &data);
     void hub_download_entries(SteamLeaderboard_t board_handle, const nlohmann::json &req, SteamAPICall_t api);
+
+    // classic hub: stats and achievements of other players, all keyed by lower case names
+    struct Hub_User_Stat {
+        bool is_int = true;
+        uint32 raw = 0; // the bits of a float unless is_int
+    };
+    struct Hub_User_Stats {
+        std::map<std::string, Hub_User_Stat> stats{};
+        std::map<std::string, uint32> achievements{}; // only the unlocked ones, with their unlock time (0 = unknown)
+    };
+    struct Hub_User_Stats_Request {
+        uint64 user = 0;
+        SteamAPICall_t api = k_uAPICallInvalid;
+    };
+    std::map<uint64, Hub_User_Stats> hub_user_stats{};
+    std::deque<Hub_User_Stats_Request> hub_user_stats_queue{}; // a game can ask for its whole friends list at once
+    unsigned hub_user_stats_loading = 0;
+    void ask_hub_user_stats();
+    void take_hub_user_stats(const Hub_User_Stats_Request &request, const classic_hub::Reply &reply);
+    const Hub_User_Stats *find_hub_user_stats(CSteamID id) const;
+    bool get_hub_user_stat(const Hub_User_Stats &user, const char *name, bool want_int, uint32 &raw) const;
 
     std::map<uint64, Pending_User_Stats_Request> pending_user_stats_requests;
     std::map<uint64, Steam_User_Stats_Data> received_user_stats_data;

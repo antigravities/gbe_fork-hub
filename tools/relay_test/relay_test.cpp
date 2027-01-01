@@ -1,0 +1,131 @@
+/* Calls steam functions that are forwarded to the hub and writes what comes back to relay_test.txt next to the exe.
+ *
+ * For checking the hub bridge without a game that uses a call. Start it like a game, in place of the game's exe: it loads
+ * the steamclient dll the same way steam_api does, and the hub answers for the app id it was started with.
+ *
+ * usage: relay_test [max friends, default 20] [names of stats to read for each of them...]
+ */
+#include <windows.h>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include "steam/steam_api.h"
+
+static FILE *out = nullptr;
+
+#define SAY(...) do { printf(__VA_ARGS__); if (out) { fprintf(out, __VA_ARGS__); fflush(out); } } while (0)
+
+static std::string steamclient_path()
+{
+#ifdef _WIN64
+    const char *value = "SteamClientDll64";
+#else
+    const char *value = "SteamClientDll";
+#endif
+    char path[MAX_PATH]{};
+    DWORD size = sizeof(path) - 1;
+    HKEY key{};
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &key) != ERROR_SUCCESS) return "";
+    const auto result = RegQueryValueExA(key, value, nullptr, nullptr, (LPBYTE)path, &size);
+    RegCloseKey(key);
+    return result == ERROR_SUCCESS ? path : "";
+}
+
+static HSteamPipe steam_pipe = 0;
+static ISteamUtils *utils = nullptr;
+static bool (*get_callback)(HSteamPipe, CallbackMsg_t *) = nullptr;
+static void (*free_callback)(HSteamPipe) = nullptr;
+
+static void pump()
+{
+    CallbackMsg_t msg{};
+    while (get_callback(steam_pipe, &msg)) free_callback(steam_pipe);
+}
+
+// false when there was no answer in time
+template <typename T>
+static bool wait(SteamAPICall_t call, T &result, DWORD timeout_ms = 30000)
+{
+    const auto start = GetTickCount();
+    bool failed = false;
+    while (!utils->IsAPICallCompleted(call, &failed)) {
+        if (GetTickCount() - start > timeout_ms) return false;
+        pump();
+        Sleep(20);
+    }
+    return utils->GetAPICallResult(call, &result, sizeof(result), T::k_iCallback, &failed) && !failed;
+}
+
+int main(int argc, char **argv)
+{
+    char exe[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, exe, sizeof(exe) - 1);
+    std::string folder(exe);
+    folder.erase(folder.find_last_of("\\/") + 1);
+    out = fopen((folder + "relay_test.txt").c_str(), "w");
+
+    const auto path = steamclient_path();
+    const auto dll = path.empty() ? nullptr : LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    SAY("steamclient: %s %s\n", path.c_str(), dll ? "loaded" : "NOT LOADED");
+    if (!dll) return 1;
+
+    const auto create = (void *(*)(const char *, int *))GetProcAddress(dll, "CreateInterface");
+    get_callback = (decltype(get_callback))GetProcAddress(dll, "Steam_BGetCallback");
+    free_callback = (decltype(free_callback))GetProcAddress(dll, "Steam_FreeLastCallback");
+    const auto client = create ? (ISteamClient *)create(STEAMCLIENT_INTERFACE_VERSION, nullptr) : nullptr;
+    if (!client || !get_callback || !free_callback) { SAY("not a usable steamclient\n"); return 1; }
+
+    steam_pipe = client->CreateSteamPipe();
+    const auto user = client->ConnectToGlobalUser(steam_pipe);
+    utils = client->GetISteamUtils(steam_pipe, STEAMUTILS_INTERFACE_VERSION);
+    const auto friends = client->GetISteamFriends(user, steam_pipe, STEAMFRIENDS_INTERFACE_VERSION);
+    const auto stats = client->GetISteamUserStats(user, steam_pipe, STEAMUSERSTATS_INTERFACE_VERSION);
+    if (!utils || !friends || !stats) { SAY("missing interfaces\n"); return 1; }
+    SAY("app %u\n", utils->GetAppID());
+
+    NumberOfCurrentPlayers_t players{};
+    const bool counted = wait(stats->GetNumberOfCurrentPlayers(), players);
+    SAY("players right now: answered %d, success %d, %d\n", (int)counted, (int)players.m_bSuccess, (int)players.m_cPlayers);
+
+    const auto achievements = stats->GetNumAchievements();
+    SAY("the game has %u achievements\n", achievements);
+
+    struct Request { CSteamID id; SteamAPICall_t call; };
+    std::vector<Request> requests{};
+    const int count = friends->GetFriendCount(k_EFriendFlagImmediate);
+    const int limit = argc > 1 ? atoi(argv[1]) : 20;
+    for (int i = 0; i < count && i < limit; ++i) {
+        const auto id = friends->GetFriendByIndex(i, k_EFriendFlagImmediate);
+        requests.push_back({ id, stats->RequestUserStats(id) }); // all at once, like games do for a friends list
+    }
+    SAY("%d friends, asked for %zu\n", count, requests.size());
+
+    for (const auto &request : requests) {
+        UserStatsReceived_t received{};
+        const bool answered = wait(request.call, received, 120000);
+        unsigned unlocked = 0, readable = 0;
+        uint32 latest = 0;
+        for (uint32 i = 0; i < achievements; ++i) {
+            bool achieved = false;
+            uint32 time = 0;
+            if (!stats->GetUserAchievementAndUnlockTime(request.id, stats->GetAchievementName(i), &achieved, &time)) continue;
+            ++readable;
+            unlocked += achieved;
+            if (time > latest) latest = time;
+        }
+        SAY("..%03llu answered %d, result %d, same user %d, achievements %u unlocked of %u readable, latest %u",
+            request.id.ConvertToUint64() % 1000, (int)answered, (int)received.m_eResult, (int)(received.m_steamIDUser == request.id),
+            unlocked, readable, latest);
+        for (int i = 2; i < argc; ++i) {
+            int32 whole = 0;
+            float real = 0;
+            if (stats->GetUserStat(request.id, argv[i], &whole)) SAY(", %s = %d", argv[i], whole);
+            else if (stats->GetUserStat(request.id, argv[i], &real)) SAY(", %s = %g", argv[i], real);
+            else SAY(", no %s", argv[i]);
+        }
+        SAY("\n");
+    }
+    SAY("done\n");
+    return 0;
+}

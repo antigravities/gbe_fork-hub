@@ -152,14 +152,45 @@ SteamAPICall_t Steam_User_Stats::GetNumberOfCurrentPlayers()
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
-    std::random_device rd{};
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<int32> distrib(117, 1017);
- 
-    NumberOfCurrentPlayers_t data{};
-    data.m_bSuccess = 1;
-    data.m_cPlayers = distrib(gen);
+
+    const auto made_up = [] {
+        std::random_device rd{};
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<int32> distrib(117, 1017);
+
+        NumberOfCurrentPlayers_t data{};
+        data.m_bSuccess = 1;
+        data.m_cPlayers = distrib(gen);
+        return data;
+    };
+
+    if (classic_hub::known_support(classic_hub::feature::current_players) != classic_hub::Support::no) {
+        const auto api = callback_results->reserveCallResult();
+        const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/players";
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::current_players, "GET", path, "", 25, [this, alive, api, made_up](const classic_hub::Reply &reply) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            NumberOfCurrentPlayers_t data{};
+            if (reply.support == classic_hub::Support::no) {
+                data = made_up();
+            } else if (reply.ok()) {
+                try {
+                    auto j = nlohmann::json::parse(reply.body);
+                    if (j.value("result", 0) == k_EResultOK) {
+                        data.m_cPlayers = j.at("players").get<int32>();
+                        data.m_bSuccess = 1;
+                    }
+                } catch (...) {}
+            }
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
+
+    auto data = made_up();
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;

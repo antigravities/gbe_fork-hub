@@ -480,6 +480,88 @@ bool Steam_User_Stats::StoreStats()
 
 // Friends stats
 
+// --- classic hub: the real stats and achievements of other players
+
+constexpr static const unsigned HUB_USER_STATS_AT_ONCE = 4;
+
+void Steam_User_Stats::ask_hub_user_stats()
+{
+    while (hub_user_stats_loading < HUB_USER_STATS_AT_ONCE && !hub_user_stats_queue.empty()) {
+        const auto request = hub_user_stats_queue.front();
+        hub_user_stats_queue.pop_front();
+        ++hub_user_stats_loading;
+
+        const auto path = "/api/apps/" + std::to_string(settings->get_local_game_id().AppID()) + "/users/" + std::to_string(request.user) + "/stats";
+        auto alive = hub_alive;
+        // a bit longer than the hub waits for steam
+        classic_hub::request_async(classic_hub::feature::user_stats, "GET", path, "", 25, [this, alive, request](const classic_hub::Reply &reply) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+
+            --hub_user_stats_loading;
+            take_hub_user_stats(request, reply);
+            ask_hub_user_stats();
+        });
+    }
+}
+
+void Steam_User_Stats::take_hub_user_stats(const Hub_User_Stats_Request &request, const classic_hub::Reply &reply)
+{
+    if (reply.support == classic_hub::Support::no) {
+        // this hub can't do it, so look for the player on the local network
+        Pending_User_Stats_Request pusr{};
+        pusr.api_id = request.api;
+        pusr.created_time = std::chrono::high_resolution_clock::now();
+        pusr.is_sent = false;
+        pending_user_stats_requests[request.user] = pusr;
+        return;
+    }
+
+    // stats we already have stay usable if steam can't be reached this time, like in the real client
+    bool success = false;
+    if (reply.ok()) {
+        try {
+            auto j = nlohmann::json::parse(reply.body);
+            if (j.value("result", 0) == k_EResultOK) {
+                Hub_User_Stats user{};
+                for (const auto &stat : j.at("stats")) {
+                    Hub_User_Stat value{};
+                    value.is_int = stat.at("type").get<int>() == 1;
+                    value.raw = stat.at("raw").get<uint32>();
+                    user.stats[common_helpers::to_lower(stat.at("name").get<std::string>())] = value;
+                }
+                for (const auto &ach : j.at("achievements")) {
+                    user.achievements[common_helpers::to_lower(ach.at("name").get<std::string>())] = ach.value("time", 0u);
+                }
+                hub_user_stats[request.user] = std::move(user);
+                success = true;
+            } else {
+                hub_user_stats.erase(request.user); // e.g. the profile is private now
+            }
+        } catch (...) {
+            success = false;
+        }
+    }
+    PRINT_DEBUG("classic hub: stats of %llu -> %i", (unsigned long long)request.user, (int)success);
+    trigger_user_stats_received(CSteamID((uint64)request.user), request.api, success);
+}
+
+const Steam_User_Stats::Hub_User_Stats *Steam_User_Stats::find_hub_user_stats(CSteamID id) const
+{
+    auto user = hub_user_stats.find(id.ConvertToUint64());
+    return hub_user_stats.end() == user ? nullptr : &user->second;
+}
+
+// false when the game has no such stat or it's of the other type
+bool Steam_User_Stats::get_hub_user_stat(const Hub_User_Stats &user, const char *name, bool want_int, uint32 &raw) const
+{
+    auto stat = user.stats.find(common_helpers::to_lower(name));
+    if (user.stats.end() == stat || stat->second.is_int != want_int) return false;
+    raw = stat->second.raw;
+    return true;
+}
+
+
 // downloads stats for the user
 // returns a UserStatsReceived_t received when completed
 // if the other user has no stats, UserStatsReceived_t.m_eResult will be set to k_EResultFail
@@ -497,6 +579,15 @@ SteamAPICall_t Steam_User_Stats::RequestUserStats( CSteamID steamIDUser )
 
     if (steamIDUser == settings->get_local_steam_id()) {
         return trigger_user_stats_received(steamIDUser);
+    }
+
+    if (steamIDUser.BIndividualAccount() && classic_hub::known_support(classic_hub::feature::user_stats) != classic_hub::Support::no) {
+        Hub_User_Stats_Request request{};
+        request.user = steamIDUser.ConvertToUint64();
+        request.api = callback_results->reserveCallResult();
+        hub_user_stats_queue.push_back(request);
+        ask_hub_user_stats();
+        return request.api;
     }
 
     Pending_User_Stats_Request pusr{};
@@ -523,6 +614,15 @@ bool Steam_User_Stats::GetUserStat( CSteamID steamIDUser, const char *pchName, i
 
     if (pData)
         *pData = 0;
+
+    if (const auto user = find_hub_user_stats(steamIDUser)) {
+        uint32 raw = 0;
+        if (!get_hub_user_stat(*user, pchName, true, raw)) return false;
+        if (pData) memcpy(pData, &raw, sizeof(*pData));
+        return true;
+    }
+    // like the real client without a successful RequestUserStats()
+    if (classic_hub::known_support(classic_hub::feature::user_stats) == classic_hub::Support::yes) return false;
 
     std::string stat_name = common_helpers::to_lower(pchName);
     const auto &stats_config = settings->getStats();
@@ -558,6 +658,15 @@ bool Steam_User_Stats::GetUserStat( CSteamID steamIDUser, const char *pchName, f
 
     if (pData)
         *pData = 0.0f;
+
+    if (const auto user = find_hub_user_stats(steamIDUser)) {
+        uint32 raw = 0;
+        if (!get_hub_user_stat(*user, pchName, false, raw)) return false;
+        if (pData) memcpy(pData, &raw, sizeof(*pData));
+        return true;
+    }
+    // like the real client without a successful RequestUserStats()
+    if (classic_hub::known_support(classic_hub::feature::user_stats) == classic_hub::Support::yes) return false;
 
     std::string stat_name = common_helpers::to_lower(pchName);
     const auto &stats_config = settings->getStats();
