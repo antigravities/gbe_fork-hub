@@ -6,6 +6,8 @@
  * usage: relay_test [max friends, default 20] [names of stats to read for each of them...]
  *        relay_test presence [seconds, default 60]
  *            sets a rich presence status, and writes down the friends in this game and every change of theirs
+ *        relay_test profiles
+ *            steam levels of us and all friends, and which of them have a nickname (only its length and a checksum)
  */
 #include <windows.h>
 #include <cstdio>
@@ -124,6 +126,44 @@ static void presence(ISteamFriends *friends, ISteamUser *me, DWORD seconds)
     }
 }
 
+static std::vector<std::pair<CSteamID, int>> level_updates{};
+
+static void profiles(ISteamFriends *friends, ISteamUser *me)
+{
+    presence_friends = friends;
+    on_callback = [](const CallbackMsg_t &msg) {
+        if (msg.m_iCallback != PersonaStateChange_t::k_iCallback) return;
+        const auto change = (const PersonaStateChange_t *)msg.m_pubParam;
+        if (change->m_nChangeFlags & k_EPersonaChangeSteamLevel) {
+            level_updates.emplace_back(CSteamID(change->m_ulSteamID), presence_friends->GetFriendSteamLevel(CSteamID(change->m_ulSteamID)));
+        }
+    };
+    auto start = GetTickCount();
+    const int ours = me->GetPlayerSteamLevel();
+    SAY("our level: %d after %lu ms, as a friend: %d\n", ours, GetTickCount() - start, friends->GetFriendSteamLevel(me->GetSteamID()));
+
+    const int count = friends->GetFriendCount(k_EFriendFlagImmediate);
+    int known = 0;
+    for (int i = 0; i < count; ++i) known += friends->GetFriendSteamLevel(friends->GetFriendByIndex(i, k_EFriendFlagImmediate)) != 0;
+    SAY("%d friends, %d levels known right away\n", count, known);
+    start = GetTickCount();
+    while ((int)level_updates.size() < count && GetTickCount() - start < 20000) {
+        pump();
+        Sleep(20);
+    }
+    SAY("%zu level callbacks after %lu ms\n", level_updates.size(), GetTickCount() - start);
+
+    for (int i = 0; i < count; ++i) {
+        const auto id = friends->GetFriendByIndex(i, k_EFriendFlagImmediate);
+        const auto nickname = friends->GetPlayerNickname(id);
+        unsigned sum = 2166136261u; // fnv-1a
+        for (const char *c = nickname ? nickname : ""; *c; ++c) sum = (sum ^ (unsigned char)*c) * 16777619u;
+        SAY("..%03llu level %d", id.ConvertToUint64() % 1000, friends->GetFriendSteamLevel(id));
+        if (nickname) SAY(", nickname %zu bytes %08x", strlen(nickname), sum);
+        SAY("\n");
+    }
+}
+
 int main(int argc, char **argv)
 {
     char exe[MAX_PATH]{};
@@ -154,6 +194,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "presence")) {
         const auto me = client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION);
         presence(friends, me, argc > 2 ? atoi(argv[2]) : 60);
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "profiles")) {
+        profiles(friends, client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION));
         SAY("done\n");
         return 0;
     }

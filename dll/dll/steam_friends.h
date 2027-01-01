@@ -56,6 +56,18 @@ struct Hub_Friends_Inbox {
     bool have_presence{};
     bool presence_ok{};
     std::map<uint64, std::map<std::string, std::string>> presence{}; // the friends who have any
+
+    bool levels_answered{}; // like answered
+    bool levels_asking{};
+    bool have_levels{};
+    bool levels_ok{};
+    int own_level{};
+    std::map<uint64, int> levels{};
+
+    bool nicknames_answered{};
+    bool nicknames_asking{};
+    bool have_nicknames{};
+    std::map<uint64, std::string> nicknames{};
 };
 
 class Steam_Friends : 
@@ -119,6 +131,20 @@ public ISteamFriends
     bool hub_presence_changed{}; // ours isn't on steam yet
     std::chrono::steady_clock::time_point hub_presence_last_send{};
 
+    std::map<uint64, int> hub_levels{};
+    std::set<uint64> hub_levels_wanted{}; // the game asked for these and waits for a callback
+    std::vector<uint64> hub_levels_asked{};
+    std::chrono::steady_clock::time_point hub_levels_next_ask{};
+    int hub_own_level = -1; // -1 = not known yet
+    bool hub_own_level_waited{};
+    bool hub_own_level_missed{}; // the game read it before it was there
+
+    std::map<uint64, std::string> hub_nicknames{};
+    bool hub_nicknames_loaded{};
+    bool hub_nicknames_waited{};
+    bool hub_nicknames_missed{};
+    std::chrono::steady_clock::time_point hub_nicknames_last_ask{};
+
     Friend *find_friend(CSteamID id);
 
     const Hub_Friend *find_hub_friend(CSteamID id);
@@ -137,6 +163,13 @@ public ISteamFriends
     void send_hub_presence();
     void ask_hub_presence();
     void take_hub_presence();
+
+    void ask_hub_levels();
+    void take_hub_levels();
+    int own_hub_level();
+
+    void ask_hub_nicknames();
+    void take_hub_nicknames();
 
     // Asks for an account's real picture. True while it's on its way; after that it's in avatars, or the hub has none and
     // the normal avatars have to do.

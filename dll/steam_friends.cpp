@@ -32,6 +32,9 @@ constexpr const std::chrono::seconds HUB_PRESENCE_INTERVAL{ 10 };
 constexpr const std::chrono::seconds HUB_PRESENCE_SEND_INTERVAL{ 1 };
 constexpr const std::chrono::seconds HUB_PRESENCE_SEND_RETRY{ 5 };
 constexpr const size_t HUB_PRESENCE_MAX_PLAYERS = 200; // in one request
+constexpr const size_t HUB_LEVELS_AT_ONCE = 100;
+constexpr const std::chrono::seconds HUB_LEVELS_RETRY{ 5 };
+constexpr const std::chrono::minutes HUB_NICKNAMES_INTERVAL{ 5 };
 
 
 Friend* Steam_Friends::find_friend(CSteamID id)
@@ -368,6 +371,159 @@ void Steam_Friends::take_hub_presence()
     for (const auto id : changed) rich_presence_updated(CSteamID(id), settings->get_local_game_id().AppID());
 }
 
+// Asks for the account's level, which real steam has right away, and for the players the game wanted to know about.
+void Steam_Friends::ask_hub_levels()
+{
+    if (classic_hub::known_support(classic_hub::feature::steam_levels) == classic_hub::Support::no) return;
+    if (hub_own_level >= 0 && hub_levels_wanted.empty()) return;
+    if (std::chrono::steady_clock::now() < hub_levels_next_ask) return;
+
+    auto inbox = hub_inbox;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (inbox->levels_asking || inbox->have_levels) return;
+        inbox->levels_asking = true;
+    }
+    hub_levels_asked.clear();
+    for (const auto id : hub_levels_wanted) {
+        if (hub_levels_asked.size() >= HUB_LEVELS_AT_ONCE) break;
+        hub_levels_asked.push_back(id);
+    }
+    const auto body = nlohmann::json{ {"ids", hub_levels_asked} }.dump();
+    classic_hub::request_async(classic_hub::feature::steam_levels, "POST", "/api/steam-levels", body, 15, [inbox](const classic_hub::Reply &reply) {
+        std::map<uint64, int> levels{};
+        int own = 0; // = steam didn't say, which is what it tells games then
+        bool ok = reply.ok();
+        if (ok) {
+            try {
+                const auto json = nlohmann::json::parse(reply.body);
+                const auto &me = json.at("me");
+                if (me.is_number()) own = me.get<int>();
+                for (const auto &e : json.at("levels")) levels[e.at("steamId").get<uint64_t>()] = e.at("level").get<int>();
+            } catch (...) {
+                ok = false;
+            }
+        }
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        inbox->levels = std::move(levels);
+        inbox->own_level = own;
+        inbox->levels_ok = ok;
+        inbox->have_levels = true;
+        inbox->levels_asking = false;
+        inbox->levels_answered = true;
+        inbox->cv.notify_all();
+    });
+}
+
+void Steam_Friends::take_hub_levels()
+{
+    std::map<uint64, int> levels{};
+    int own = 0;
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        if (!hub_inbox->have_levels) return;
+        hub_inbox->have_levels = false;
+        if (!hub_inbox->levels_ok) {
+            hub_levels_next_ask = std::chrono::steady_clock::now() + HUB_LEVELS_RETRY;
+            return;
+        }
+        levels.swap(hub_inbox->levels);
+        own = hub_inbox->own_level;
+    }
+    PRINT_DEBUG("%zu of %zu steam levels from the hub, ours is %i", levels.size(), hub_levels_asked.size(), own);
+    if (hub_own_level < 0) {
+        hub_own_level = own;
+        if (hub_own_level_missed) persona_change(settings->get_local_steam_id(), k_EPersonaChangeSteamLevel);
+    }
+    for (const auto id : hub_levels_asked) {
+        hub_levels_wanted.erase(id);
+        auto level = levels.find(id);
+        hub_levels[id] = levels.end() == level ? 0 : level->second;
+        if (levels.end() != level) persona_change(CSteamID(id), k_EPersonaChangeSteamLevel);
+    }
+    hub_levels_asked.clear();
+}
+
+int Steam_Friends::own_hub_level()
+{
+    if (hub_own_level < 0 && !hub_own_level_waited) {
+        hub_own_level_waited = true;
+        {
+            std::unique_lock<std::mutex> lock(hub_inbox->mutex);
+            hub_inbox->cv.wait_for(lock, HUB_FRIENDS_WAIT, [this] { return hub_inbox->levels_answered; });
+        }
+        take_hub_levels();
+    }
+    if (hub_own_level >= 0) return hub_own_level;
+    hub_own_level_missed = true;
+    // the hub may have said only now that it can't do this
+    return classic_hub::known_support(classic_hub::feature::steam_levels) == classic_hub::Support::no ? 100 : 0;
+}
+
+void Steam_Friends::ask_hub_nicknames()
+{
+    if (classic_hub::known_support(classic_hub::feature::nicknames) == classic_hub::Support::no) return;
+    auto inbox = hub_inbox;
+    {
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (inbox->nicknames_asking) return;
+        inbox->nicknames_asking = true;
+    }
+    hub_nicknames_last_ask = std::chrono::steady_clock::now();
+    classic_hub::request_async(classic_hub::feature::nicknames, "GET", "/api/nicknames", "", 15, [inbox](const classic_hub::Reply &reply) {
+        std::map<uint64, std::string> nicknames{};
+        bool ok = reply.ok();
+        if (ok) {
+            try {
+                const auto json = nlohmann::json::parse(reply.body);
+                for (const auto &e : json.at("nicknames")) {
+                    auto nickname = e.at("nickname").get<std::string>();
+                    if (!nickname.empty()) nicknames[e.at("steamId").get<uint64_t>()] = std::move(nickname);
+                }
+            } catch (...) {
+                ok = false;
+            }
+        }
+        std::lock_guard<std::mutex> lock(inbox->mutex);
+        if (ok) {
+            inbox->nicknames = std::move(nicknames);
+            inbox->have_nicknames = true;
+        }
+        inbox->nicknames_answered = true;
+        inbox->nicknames_asking = false;
+        inbox->cv.notify_all();
+    });
+}
+
+void Steam_Friends::take_hub_nicknames()
+{
+    std::map<uint64, std::string> nicknames{};
+    {
+        std::lock_guard<std::mutex> lock(hub_inbox->mutex);
+        if (!hub_inbox->have_nicknames) return;
+        hub_inbox->have_nicknames = false;
+        nicknames.swap(hub_inbox->nicknames);
+    }
+    PRINT_DEBUG("%zu nicknames from the hub", nicknames.size());
+    std::vector<uint64> changed{};
+    for (const auto &entry : hub_nicknames) {
+        if (!nicknames.count(entry.first)) changed.push_back(entry.first);
+    }
+    for (const auto id : changed) hub_nicknames.erase(id);
+    for (auto &entry : nicknames) {
+        auto &known = hub_nicknames[entry.first];
+        if (known == entry.second) continue; // the game may still hold a pointer to it
+        known = std::move(entry.second);
+        changed.push_back(entry.first);
+    }
+    // the first ones aren't news to a game that hasn't looked yet
+    const bool tell = hub_nicknames_loaded || hub_nicknames_missed;
+    hub_nicknames_loaded = true;
+    if (tell) {
+        for (const auto id : changed) persona_change(CSteamID(id), k_EPersonaChangeNickname);
+    }
+}
+
 void Steam_Friends::persona_change(CSteamID id, EPersonaChange flags)
 {
     PersonaStateChange_t data;
@@ -530,6 +686,8 @@ Steam_Friends::Steam_Friends(Settings* settings, class Local_Storage* local_stor
     this->run_every_runcb->add(&Steam_Friends::steam_friends_run_every_runcb, this);
 
     ask_hub_friends();
+    ask_hub_levels();
+    ask_hub_nicknames();
 }
 
 Steam_Friends::~Steam_Friends()
@@ -952,18 +1110,41 @@ const char* Steam_Friends::GetFriendPersonaNameHistory( CSteamID steamIDFriend, 
 // friends steam level
 int Steam_Friends::GetFriendSteamLevel( CSteamID steamIDFriend )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu", steamIDFriend.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 100;
+    if (classic_hub::known_support(classic_hub::feature::steam_levels) == classic_hub::Support::no) return 100;
+    if (steamIDFriend == settings->get_local_steam_id()) return own_hub_level();
+    if (!steamIDFriend.BIndividualAccount()) return 0;
+    // only known from the LAN, steam may not have such an account
+    if (find_friend(steamIDFriend) && !find_hub_friend(steamIDFriend)) return 100;
+
+    auto known = hub_levels.find(steamIDFriend.ConvertToUint64());
+    if (known != hub_levels.end()) return known->second;
+    hub_levels_wanted.insert(steamIDFriend.ConvertToUint64()); // a callback says when it's there
+    return 0;
 }
 
 
 // Returns nickname the current user has set for the specified player. Returns NULL if the no nickname has been set for that player.
 const char* Steam_Friends::GetPlayerNickname( CSteamID steamIDPlayer )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu", steamIDPlayer.ConvertToUint64());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return NULL;
+    if (classic_hub::known_support(classic_hub::feature::nicknames) == classic_hub::Support::no) return NULL;
+    if (!hub_nicknames_loaded) {
+        // real steam has them as soon as the game starts
+        if (!hub_nicknames_waited) {
+            hub_nicknames_waited = true;
+            {
+                std::unique_lock<std::mutex> hub_lock(hub_inbox->mutex);
+                hub_inbox->cv.wait_for(hub_lock, HUB_FRIENDS_WAIT, [this] { return hub_inbox->nicknames_answered; });
+            }
+            take_hub_nicknames();
+        }
+        if (!hub_nicknames_loaded) hub_nicknames_missed = true;
+    }
+    auto nickname = hub_nicknames.find(steamIDPlayer.ConvertToUint64());
+    return nickname == hub_nicknames.end() ? NULL : nickname->second.c_str();
 }
 
 
@@ -1888,6 +2069,10 @@ void Steam_Friends::RunCallbacks()
         take_hub_presence();
         ask_hub_presence();
         send_hub_presence();
+        take_hub_levels();
+        ask_hub_levels();
+        take_hub_nicknames();
+        if (std::chrono::steady_clock::now() - hub_nicknames_last_ask >= (hub_nicknames_loaded ? std::chrono::seconds(HUB_NICKNAMES_INTERVAL) : HUB_FRIENDS_RETRY)) ask_hub_nicknames();
         if (std::chrono::steady_clock::now() - hub_last_ask >= (hub_list_loaded ? HUB_FRIENDS_INTERVAL : HUB_FRIENDS_RETRY)) ask_hub_friends();
     }
 }

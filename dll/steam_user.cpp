@@ -911,7 +911,8 @@ int Steam_User::GetGameBadgeLevel( int nSeries, bool bFoil )
 int Steam_User::GetPlayerSteamLevel()
 {
     PRINT_DEBUG_ENTRY();
-    return 100;
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    return get_steam_client()->steam_friends->GetFriendSteamLevel(settings->get_local_steam_id());
 }
 
 // Requests a URL which authenticates an in-game browser for store check-out,
