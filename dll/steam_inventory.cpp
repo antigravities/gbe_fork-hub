@@ -1088,9 +1088,14 @@ bool Steam_Inventory::GetEligiblePromoItemDefinitionIDs(
 STEAM_CALL_RESULT( SteamInventoryStartPurchaseResult_t )
 SteamAPICall_t Steam_Inventory::StartPurchase( STEAM_ARRAY_COUNT(unArrayLength) const SteamItemDef_t *pArrayItemDefs, STEAM_ARRAY_COUNT(unArrayLength) const uint32 *punArrayQuantity, uint32 unArrayLength )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%u", unArrayLength);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 0;
+    // nothing is ever bought, but the game gets to know that instead of waiting
+    SteamInventoryStartPurchaseResult_t data{};
+    data.m_result = k_EResultFail;
+    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    return ret;
 }
 
 
@@ -1099,22 +1104,94 @@ STEAM_CALL_RESULT( SteamInventoryRequestPricesResult_t )
 SteamAPICall_t Steam_Inventory::RequestPrices()
 {
     PRINT_DEBUG_ENTRY();
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (!item_definitions_loaded) {
+        if (use_hub()) hub_load_definitions();
+        else call_definition_update = true;
+    }
+    price_requests.push_back({ callback_results->reserveCallResult(), std::chrono::steady_clock::now() });
+    return price_requests.back().api;
+}
+
+bool Steam_Inventory::read_price(const std::string &id, const std::string &currency, const std::string &now, item_prices::Price &price, int depth) const
+{
+    const auto def = defined_items.find(id);
+    if (def == defined_items.end() || !def->is_object()) return false;
+    const auto property = [&def](const char *name) {
+        const auto it = def->find(name);
+        return it != def->end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+    const auto text = property("price_category").empty() ? property("price") : property("price_category");
+    if (!item_prices::parse(text, currency, now, price)) return false;
+    if (property("type") != "bundle" || property("use_bundle_price") == "true" || depth > 3) return true;
+
+    // "101x1;102x5", its own price only says that it's for sale
+    item_prices::Price sum{};
+    for (const auto &part : item_prices::split(property("bundle"), ';')) {
+        const auto x = part.find('x');
+        item_prices::Price one{};
+        if (!read_price(part.substr(0, x), currency, now, one, depth + 1)) return true;
+        uint64 count = 1;
+        if (x != std::string::npos) {
+            try { count = std::stoul(part.substr(x + 1)); } catch (...) { return true; }
+        }
+        sum.current += one.current * count;
+        sum.base += one.base * count;
+    }
+    price = sum;
+    return true;
+}
+
+std::string Steam_Inventory::read_prices()
+{
+    std::vector<std::string> texts{};
+    for (const auto &def : defined_items) {
+        for (const auto name : { "price_category", "price" }) {
+            const auto it = def.is_object() ? def.find(name) : def.end();
+            if (it != def.end() && it->is_string()) texts.push_back(it->get<std::string>());
+        }
+    }
+    const auto currency = item_prices::pick_currency(texts);
+
+    char now[32]{};
+    const auto time = std::time(nullptr);
+    std::strftime(now, sizeof(now), "%Y%m%dT%H%M%SZ", std::gmtime(&time));
+
+    prices.clear();
+    for (auto def = defined_items.begin(); def != defined_items.end(); ++def) {
+        item_prices::Price price{};
+        if (!read_price(def.key(), currency, now, price)) continue;
+        try { prices[std::stoi(def.key())] = price; } catch (...) {}
+    }
+    PRINT_DEBUG("%zu prices in '%s'", prices.size(), currency.c_str());
+    return currency.empty() ? "USD" : currency;
+}
+
+void Steam_Inventory::finish_price_requests()
+{
+    if (price_requests.empty()) return;
+    const bool loading = hub_definitions_loading || call_definition_update;
+    const auto waited = std::chrono::steady_clock::now() - price_requests.front().time;
+    if (!item_definitions_loaded && loading && waited < std::chrono::seconds(90)) return;
+
     SteamInventoryRequestPricesResult_t data{};
-    data.m_result = k_EResultOK;
-    memcpy(data.m_rgchCurrency, "USD", 4);
-    
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data), 0.2);
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data), 0.2);
-    return ret;
+    data.m_result = item_definitions_loaded ? k_EResultOK : k_EResultFail;
+    const auto currency = item_definitions_loaded ? read_prices() : std::string{"USD"};
+    currency.copy(data.m_rgchCurrency, sizeof(data.m_rgchCurrency) - 1);
+    for (const auto &request : price_requests) {
+        callback_results->addCallResult(request.api, data.k_iCallback, &data, sizeof(data));
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    }
+    price_requests.clear();
 }
 
 
 // Returns the number of items with prices.  Need to call RequestPrices() first.
 uint32 Steam_Inventory::GetNumItemsWithPrices()
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%zu", prices.size());
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 0;
+    return static_cast<uint32>(prices.size());
 }
 
 bool Steam_Inventory::GetItemsWithPrices( STEAM_ARRAY_COUNT(unArrayLength) STEAM_OUT_ARRAY_COUNT(pArrayItemDefs, Items with prices) SteamItemDef_t *pArrayItemDefs,
@@ -1122,9 +1199,18 @@ bool Steam_Inventory::GetItemsWithPrices( STEAM_ARRAY_COUNT(unArrayLength) STEAM
 									 STEAM_ARRAY_COUNT(unArrayLength) STEAM_OUT_ARRAY_COUNT(pPrices, List of prices for the given item defs) uint64 *pBasePrices,
 									 uint32 unArrayLength )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%u", unArrayLength);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    if (prices.empty()) return false;
+    uint32 i = 0;
+    for (const auto &[id, price] : prices) {
+        if (i >= unArrayLength) break;
+        if (pArrayItemDefs) pArrayItemDefs[i] = id;
+        if (pCurrentPrices) pCurrentPrices[i] = price.current;
+        if (pBasePrices) pBasePrices[i] = price.base;
+        ++i;
+    }
+    return true;
 }
 
 // Returns item definition ids and their prices in the user's local currency.
@@ -1133,24 +1219,26 @@ bool Steam_Inventory::GetItemsWithPrices( STEAM_ARRAY_COUNT(unArrayLength) STEAM
                                     STEAM_ARRAY_COUNT(unArrayLength) STEAM_OUT_ARRAY_COUNT(pPrices, List of prices for the given item defs) uint64 *pPrices,
                                     uint32 unArrayLength )
 {
-    PRINT_DEBUG_TODO();
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    PRINT_DEBUG("old");
     return GetItemsWithPrices(pArrayItemDefs, pPrices, NULL, unArrayLength);
 }
 
 bool Steam_Inventory::GetItemPrice( SteamItemDef_t iDefinition, uint64 *pCurrentPrice, uint64 *pBasePrice )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%i", iDefinition);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    const auto it = prices.find(iDefinition);
+    if (it == prices.end()) return false;
+    if (pCurrentPrice) *pCurrentPrice = it->second.current;
+    if (pBasePrice) *pBasePrice = it->second.base;
+    return true;
 }
 
 // Retrieves the price for the item definition id
 // Returns false if there is no price stored for the item definition.
 bool Steam_Inventory::GetItemPrice( SteamItemDef_t iDefinition, uint64 *pPrice )
 {
-    PRINT_DEBUG_TODO();
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    PRINT_DEBUG("old %i", iDefinition);
     return GetItemPrice(iDefinition, pPrice, NULL);
 }
 
@@ -1235,6 +1323,8 @@ void Steam_Inventory::RunCallbacks()
 
         call_definition_update = false;
     }
+
+    finish_price_requests();
 
     if (local_requests && !inventory_loaded) {
         read_inventory_db();

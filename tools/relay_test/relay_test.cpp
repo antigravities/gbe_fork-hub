@@ -14,6 +14,7 @@
  *            best rated items and the ones that match the text, our subscriptions, and the best item's details, vote and files
  *        relay_test changes ITEM subscribe|unsubscribe|download|up|down|favorite|unfavorite ...
  *            does these one after another ON THE REAL ACCOUNT. After subscribe and download it waits for the installed mod
+ *        relay_test prices
  */
 #include <windows.h>
 #include <cstdio>
@@ -349,6 +350,27 @@ static void changes(ISteamUGC *ugc, AppId_t app, PublishedFileId_t item, int cou
     }
 }
 
+static void prices(ISteamInventory *inventory)
+{
+    const auto start = GetTickCount();
+    SteamInventoryRequestPricesResult_t data{};
+    const bool answered = wait(inventory->RequestPrices(), data, 100000);
+    SAY("prices: answered %d after %lu ms, result %d, currency '%s', %u items\n", (int)answered, GetTickCount() - start, (int)data.m_result, data.m_rgchCurrency, inventory->GetNumItemsWithPrices());
+    std::vector<SteamItemDef_t> ids(inventory->GetNumItemsWithPrices());
+    std::vector<uint64> now(ids.size()), normal(ids.size());
+    if (ids.empty() || !inventory->GetItemsWithPrices(ids.data(), now.data(), normal.data(), (uint32)ids.size())) return;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        char name[128]{};
+        uint32 size = sizeof(name);
+        inventory->GetItemDefinitionProperty(ids[i], "name", name, &size);
+        uint64 one = 0, one_normal = 0;
+        const bool known = inventory->GetItemPrice(ids[i], &one, &one_normal);
+        SAY("  %d '%s' %llu, normally %llu%s\n", ids[i], name, now[i], normal[i], known && one == now[i] && one_normal == normal[i] ? "" : ", GetItemPrice is different");
+    }
+    uint64 one = 0;
+    SAY("  nothing: %d\n", (int)inventory->GetItemPrice(1, &one, &one));
+}
+
 static std::vector<std::pair<CSteamID, int>> level_updates{};
 
 static void profiles(ISteamFriends *friends, ISteamUser *me)
@@ -401,7 +423,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) SAY("argument '%s'\n", argv[i]);
     // some launchers put options of the game in front of ours
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop") && strcmp(argv[i], "changes")) continue;
+        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop") && strcmp(argv[i], "changes") && strcmp(argv[i], "prices")) continue;
         argv += i - 1;
         argc -= i - 1;
         break;
@@ -444,6 +466,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "workshop")) {
         workshop(client->GetISteamUGC(user, steam_pipe, STEAMUGC_INTERFACE_VERSION), client->GetISteamRemoteStorage(user, steam_pipe, STEAMREMOTESTORAGE_INTERFACE_VERSION),
             client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION), utils->GetAppID(), argc > 2 ? argv[2] : nullptr);
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "prices")) {
+        prices(client->GetISteamInventory(user, steam_pipe, STEAMINVENTORY_INTERFACE_VERSION));
         SAY("done\n");
         return 0;
     }

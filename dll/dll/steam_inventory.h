@@ -19,6 +19,7 @@
 #define __INCLUDED_STEAM_INVENTORY_H__
 
 #include "base.h" // For SteamItemDef_t
+#include "item_prices.h"
 
 // an item in a result that came from the hub (the real steam inventory)
 struct Hub_Inventory_Item {
@@ -91,6 +92,18 @@ private:
                                        bool full_query, std::vector<SteamItemInstanceID_t> only_ids, std::function<bool()> without_hub);
     void finish_hub_request(struct Steam_Inventory_Requests &request, EResult result);
     std::string hub_localized_property(const std::string &property) const;
+
+    struct Price_request {
+        SteamAPICall_t api{};
+        std::chrono::steady_clock::time_point time{};
+    };
+    std::vector<Price_request> price_requests{}; // waiting for the item definitions, the prices are in there
+    std::map<SteamItemDef_t, item_prices::Price> prices{};
+
+    // the price of an item, or of what's in a bundle. false when it isn't for sale.
+    bool read_price(const std::string &id, const std::string &currency, const std::string &now, item_prices::Price &price, int depth = 0) const;
+    std::string read_prices(); // returns the currency
+    void finish_price_requests();
 
     static void run_every_runcb_cb(void *object);
 

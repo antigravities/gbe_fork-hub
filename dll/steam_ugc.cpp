@@ -1880,7 +1880,7 @@ bool Steam_UGC::GetItemInstallInfo( PublishedFileId_t nPublishedFileID, uint64 *
         return false;
     }
 
-    if (punSizeOnDisk) *punSizeOnDisk = mod.primaryFileSize;
+    if (punSizeOnDisk) *punSizeOnDisk = mod.total_files_sizes ? mod.total_files_sizes : mod.primaryFileSize;
     if (punTimeStamp) *punTimeStamp = mod.timeAddedToUserList;
     if (pchFolder && cchFolderSize) {
         // human fall flat doesn't send a nulled buffer, and won't recognize the proper mod path because of that
