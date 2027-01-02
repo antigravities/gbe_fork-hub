@@ -17,6 +17,12 @@
 
 #include "dll/steam_ugc.h"
 #include "dll/dll.h"
+#include "dll/classic_hub.h"
+
+static bool hub_has_workshop()
+{
+    return classic_hub::known_support(classic_hub::feature::workshop) != classic_hub::Support::no;
+}
 
 UGCQueryHandle_t Steam_UGC::new_ugc_query(EQueryType query_type, bool return_all_subscribed, uint32 page, bool next_cursor, const std::set<PublishedFileId_t> &return_only)
 {
@@ -194,6 +200,12 @@ bool Steam_UGC::internal_GetQueryUGCResult( UGCQueryHandle_t handle, uint32 inde
         return false;
     }
 
+    if (request->from_hub) {
+        if (index >= request->hub_items.size()) return false;
+        hub_workshop::fill_details(request->hub_items[index], pDetails, ver >= IUgcItfVersion::v020);
+        return true;
+    }
+
     if (index >= request->results.size()) {
         return false;
     }
@@ -205,28 +217,39 @@ bool Steam_UGC::internal_GetQueryUGCResult( UGCQueryHandle_t handle, uint32 inde
     return true;
 }
 
+// item is nullptr when only the installed mods can tell
+SteamAPICall_t Steam_UGC::finish_details_request(SteamAPICall_t api, PublishedFileId_t id, const hub_workshop::Item *item, IUgcItfVersion ver)
+{
+    const auto finish = [&](auto data) {
+        auto details = reinterpret_cast<SteamUGCDetails_t *>(&data.m_details);
+        data.m_bCachedData = false;
+        if (item) hub_workshop::fill_details(*item, details, ver >= IUgcItfVersion::v020);
+        else set_details(id, details, ver);
+
+        if (api == k_uAPICallInvalid) api = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+        else callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        return api;
+    };
+    if (ver <= IUgcItfVersion::v018) return finish(SteamUGCRequestUGCDetailsResult018_t{}); // <= SDK 1.59
+    return finish(SteamUGCRequestUGCDetailsResult_t{}); // >= SDK 1.60
+}
+
 SteamAPICall_t Steam_UGC::internal_RequestUGCDetails( PublishedFileId_t nPublishedFileID, uint32 unMaxAgeSeconds, IUgcItfVersion ver )
 {
     PRINT_DEBUG("%llu %u <%u>", nPublishedFileID, unMaxAgeSeconds, (unsigned)ver);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
-    if (ver <= IUgcItfVersion::v018) { // <= SDK 1.59
-        SteamUGCRequestUGCDetailsResult018_t data{};
-        data.m_bCachedData = false;
-        set_details(nPublishedFileID, reinterpret_cast<SteamUGCDetails_t *>(&data.m_details), ver);
-        
-        auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-        return ret;
-    } else { // >= SDK 1.60
-        SteamUGCRequestUGCDetailsResult_t data{};
-        data.m_bCachedData = false;
-        set_details(nPublishedFileID, &data.m_details, ver);
-        
-        auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-        return ret;
-    }
+    if (!hub_has_workshop()) return finish_details_request(k_uAPICallInvalid, nPublishedFileID, nullptr, ver);
+
+    const auto api = callback_results->reserveCallResult();
+    auto alive = hub_alive;
+    classic_hub::request_async(classic_hub::feature::workshop, "POST", hub_workshop::query_path(settings->get_local_game_id().AppID()), hub_workshop::details_body(nPublishedFileID), 25, [this, alive, api, nPublishedFileID, ver](const classic_hub::Reply &reply) {
+        hub_workshop::Answer answer{};
+        const bool found = reply.ok() && hub_workshop::parse(reply.body, answer) && answer.items.size() == 1;
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (*alive) finish_details_request(api, nPublishedFileID, found ? &answer.items[0] : nullptr, ver);
+    });
+    return api;
 }
 
 
@@ -242,6 +265,13 @@ Steam_UGC::Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *
 }
 
 
+Steam_UGC::~Steam_UGC()
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    *hub_alive = false;
+}
+
+
 // Query UGC associated with a user. Creator app id or consumer app id must be valid and be set to the current running app. unPage should start at 1.
 UGCQueryHandle_t Steam_UGC::CreateQueryUserUGCRequest( AccountID_t unAccountID, EUserUGCList eListType, EUGCMatchingUGCType eMatchingUGCType, EUserUGCListSortOrder eSortOrder, AppId_t nCreatorAppID, AppId_t nConsumerAppID, uint32 unPage )
 {
@@ -252,10 +282,27 @@ UGCQueryHandle_t Steam_UGC::CreateQueryUserUGCRequest( AccountID_t unAccountID, 
     // if (nCreatorAppID != settings->get_local_game_id().AppID() || nConsumerAppID != settings->get_local_game_id().AppID()) return k_UGCQueryHandleInvalid;
     if (unPage < 1) return k_UGCQueryHandleInvalid;
     if (eListType < 0) return k_UGCQueryHandleInvalid;
-    if (unAccountID != settings->get_local_steam_id().GetAccountID()) return k_UGCQueryHandleInvalid;
+    const bool other_user = unAccountID != settings->get_local_steam_id().GetAccountID();
+    if (other_user && !hub_has_workshop()) return k_UGCQueryHandleInvalid;
     
     // TODO
-    return new_ugc_query(eUserUGCRequest, eListType == k_EUserUGCList_Subscribed || eListType == k_EUserUGCList_Published, unPage);
+    const auto query = new_ugc_query(eUserUGCRequest, eListType == k_EUserUGCList_Subscribed || eListType == k_EUserUGCList_Published, unPage);
+    auto &request = ugc_queries.back();
+    const auto list = hub_workshop::user_list(eListType);
+    const auto type = hub_workshop::matching_type(eMatchingUGCType);
+    request.hub_cant = !list || type < 0;
+    request.other_user = other_user;
+    request.installed_do = eListType == k_EUserUGCList_Subscribed;
+    // the emulator may know us by another id than steam
+    request.hub_request["user"] = other_user ? std::to_string(CSteamID(unAccountID, k_EUniversePublic, k_EAccountTypeIndividual).ConvertToUint64()) : "me";
+    request.hub_request["kind"] = "user";
+    if (list) request.hub_request["list"] = list;
+    request.hub_request["sort"] = hub_workshop::sort_order(eSortOrder);
+    request.hub_request["fileType"] = std::max<int64>(type, 0);
+    request.hub_request["creatorAppId"] = nCreatorAppID;
+    request.hub_request["consumerAppId"] = nConsumerAppID;
+    request.hub_request["page"] = unPage;
+    return query;
 }
 
 
@@ -265,12 +312,27 @@ UGCQueryHandle_t Steam_UGC::CreateQueryAllUGCRequest( EUGCQuery eQueryType, EUGC
     PRINT_DEBUG("page");
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
-    if (nCreatorAppID != settings->get_local_game_id().AppID() || nConsumerAppID != settings->get_local_game_id().AppID()) return k_UGCQueryHandleInvalid;
+    {
+        const auto app = settings->get_local_game_id().AppID();
+        // real steam wants one of them, without it we only know about our own mods
+        if (hub_has_workshop() ? (nCreatorAppID != app && nConsumerAppID != app) : (nCreatorAppID != app || nConsumerAppID != app)) return k_UGCQueryHandleInvalid;
+    }
     if (unPage < 1) return k_UGCQueryHandleInvalid;
     if (eQueryType < 0) return k_UGCQueryHandleInvalid;
     
     // TODO
-    return new_ugc_query(eAllUGCRequestPage, true, unPage);
+    const auto query = new_ugc_query(eAllUGCRequestPage, true, unPage);
+    auto &request = ugc_queries.back();
+    const auto type = hub_workshop::query_type(eQueryType);
+    const auto file_type = hub_workshop::matching_type(eMatchingeMatchingUGCTypeFileType);
+    request.hub_cant = type < 0 || file_type < 0;
+    request.hub_request["kind"] = "all";
+    request.hub_request["queryType"] = std::max(type, 0);
+    request.hub_request["fileType"] = std::max<int64>(file_type, 0);
+    request.hub_request["creatorAppId"] = nCreatorAppID;
+    request.hub_request["consumerAppId"] = nConsumerAppID;
+    request.hub_request["page"] = unPage;
+    return query;
 }
 
 // Query for all matching UGC using the new deep paging interface. Creator app id or consumer app id must be valid and be set to the current running app. pchCursor should be set to NULL or "*" to get the first result set.
@@ -279,7 +341,11 @@ UGCQueryHandle_t Steam_UGC::CreateQueryAllUGCRequest( EUGCQuery eQueryType, EUGC
     PRINT_DEBUG("cursor");
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
-    if (nCreatorAppID != settings->get_local_game_id().AppID() || nConsumerAppID != settings->get_local_game_id().AppID()) return k_UGCQueryHandleInvalid;
+    {
+        const auto app = settings->get_local_game_id().AppID();
+        // real steam wants one of them, without it we only know about our own mods
+        if (hub_has_workshop() ? (nCreatorAppID != app && nConsumerAppID != app) : (nCreatorAppID != app || nConsumerAppID != app)) return k_UGCQueryHandleInvalid;
+    }
     if (eQueryType < 0) return k_UGCQueryHandleInvalid;
     
     // TODO: totally don't know what does pchCursor mean, we currently emu it to be a string of page number instead
@@ -305,7 +371,18 @@ UGCQueryHandle_t Steam_UGC::CreateQueryAllUGCRequest( EUGCQuery eQueryType, EUGC
     }
 
     // TODO
-    return new_ugc_query(eAllUGCRequestCursor, true, page, next_cursor);
+    const auto query = new_ugc_query(eAllUGCRequestCursor, true, page, next_cursor);
+    auto &request = ugc_queries.back();
+    const auto type = hub_workshop::query_type(eQueryType);
+    const auto file_type = hub_workshop::matching_type(eMatchingeMatchingUGCTypeFileType);
+    request.hub_cant = type < 0 || file_type < 0;
+    request.hub_request["kind"] = "all";
+    request.hub_request["queryType"] = std::max(type, 0);
+    request.hub_request["fileType"] = std::max<int64>(file_type, 0);
+    request.hub_request["creatorAppId"] = nCreatorAppID;
+    request.hub_request["consumerAppId"] = nConsumerAppID;
+    request.hub_request["cursor"] = cursor.empty() ? std::string("*") : cursor;
+    return query;
 }
 
 // Query for the details of the given published file ids (the RequestUGCDetails call is deprecated and replaced with this)
@@ -326,37 +403,68 @@ UGCQueryHandle_t Steam_UGC::CreateQueryUGCDetailsRequest( PublishedFileId_t *pve
     }
 #endif
 
-    return new_ugc_query(eUGCDetailsRequest, false, 0, true, only);
+    const auto query = new_ugc_query(eUGCDetailsRequest, false, 0, true, only);
+    auto &request = ugc_queries.back();
+    request.installed_do = true;
+    request.hub_request["kind"] = "details";
+    request.hub_request["ids"] = std::vector<PublishedFileId_t>(pvecPublishedFileID, pvecPublishedFileID + unNumPublishedFileIDs);
+    return query;
 }
 
 
-// Send the query to Steam
-STEAM_CALL_RESULT( SteamUGCQueryCompleted_t )
-SteamAPICall_t Steam_UGC::SendQueryUGCRequest( UGCQueryHandle_t handle )
+UGC_query *Steam_UGC::find_query(UGCQueryHandle_t handle)
 {
-    PRINT_DEBUG("%llu", handle);
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
-    const auto trigger_failure = [handle, this](){
+    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
+    return ugc_queries.end() == request ? nullptr : &(*request);
+}
+
+const hub_workshop::Item *Steam_UGC::hub_item(UGCQueryHandle_t handle, uint32 index)
+{
+    const auto request = find_query(handle);
+    return request && request->from_hub && index < request->hub_items.size() ? &request->hub_items[index] : nullptr;
+}
+
+SteamAPICall_t Steam_UGC::send_hub_query(const UGC_query &request)
+{
+    const auto api = callback_results->reserveCallResult();
+    const auto handle = request.handle;
+    const auto path = hub_workshop::query_path(settings->get_local_game_id().AppID());
+    // games can set anything, and broken utf-8 would throw
+    const auto body = request.hub_request.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    auto alive = hub_alive;
+    classic_hub::request_async(classic_hub::feature::workshop, "POST", path, body, 25, [this, alive, api, handle](const classic_hub::Reply &reply) {
+        hub_workshop::Answer answer{};
+        const bool answered = reply.ok() && hub_workshop::parse(reply.body, answer);
+
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (!*alive) return;
+
         SteamUGCQueryCompleted_t data{};
         data.m_handle = handle;
         data.m_eResult = k_EResultFail;
-        data.m_unNumResultsReturned = 0;
-        data.m_unTotalMatchingResults = 0;
-        data.m_bCachedData = false;
-        
-        auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+        if (auto request = find_query(handle)) { // the game may have released it
+            if (answered) {
+                data.m_eResult = answer.result;
+                data.m_unNumResultsReturned = static_cast<uint32>(answer.items.size());
+                data.m_unTotalMatchingResults = answer.total;
+                hub_workshop::copy_text(data.m_rgchNextCursor, sizeof(data.m_rgchNextCursor), answer.next_cursor);
+                request->from_hub = true;
+                request->hub_items = std::move(answer.items);
+            } else if (!request->other_user && (reply.support == classic_hub::Support::no || request->installed_do)) {
+                query_installed_mods(request, data);
+            }
+        }
+        PRINT_DEBUG("query %llu: %s, result %i, %u of %u", handle, answered ? "from the hub" : "no answer", (int)data.m_eResult, data.m_unNumResultsReturned, data.m_unTotalMatchingResults);
+        callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
         callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-        return ret;
-    };
-    
-    if (handle == k_UGCQueryHandleInvalid) return trigger_failure();
+    });
+    return api;
+}
 
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return trigger_failure();
-
-    SteamUGCQueryCompleted_t data{};
-    data.m_handle = handle;
+// what the emulator can say without steam: every installed mod matches
+void Steam_UGC::query_installed_mods(UGC_query *request, SteamUGCQueryCompleted_t &data)
+{
+    request->from_hub = false;
     data.m_eResult = k_EResultOK;
     data.m_bCachedData = false;
 
@@ -436,7 +544,40 @@ SteamAPICall_t Steam_UGC::SendQueryUGCRequest( UGCQueryHandle_t handle )
         ugc_bridge->add_ugc_query_result(mod.handleFile, fileid, true);
         ugc_bridge->add_ugc_query_result(mod.handlePreviewFile, fileid, false);
     }
+}
+
+
+// Send the query to Steam
+STEAM_CALL_RESULT( SteamUGCQueryCompleted_t )
+SteamAPICall_t Steam_UGC::SendQueryUGCRequest( UGCQueryHandle_t handle )
+{
+    PRINT_DEBUG("%llu", handle);
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
+    const auto trigger_failure = [handle, this](){
+        SteamUGCQueryCompleted_t data{};
+        data.m_handle = handle;
+        data.m_eResult = k_EResultFail;
+        data.m_unNumResultsReturned = 0;
+        data.m_unTotalMatchingResults = 0;
+        data.m_bCachedData = false;
+        
+        auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        return ret;
+    };
+    
+    if (handle == k_UGCQueryHandleInvalid) return trigger_failure();
+
+    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
+    if (ugc_queries.end() == request) return trigger_failure();
+
+    if (hub_has_workshop()) return request->hub_cant ? trigger_failure() : send_hub_query(*request);
+
+    SteamUGCQueryCompleted_t data{};
+    data.m_handle = handle;
+    query_installed_mods(&(*request), data);
+
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;
@@ -476,6 +617,7 @@ uint32 Steam_UGC::GetQueryUGCNumTags( UGCQueryHandle_t handle, uint32 index )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return 0;
     
+    if (const auto item = hub_item(handle, index)) return static_cast<uint32>(item->tags.size());
     auto res = get_query_ugc_tags(handle, index);
     return static_cast<uint32>(res.size());
 }
@@ -488,6 +630,11 @@ bool Steam_UGC::GetQueryUGCTag( UGCQueryHandle_t handle, uint32 index, uint32 in
     if (handle == k_UGCQueryHandleInvalid) return false;
     if (!pchValue || !cchValueSize) return false;
 
+    if (const auto item = hub_item(handle, index)) {
+        if (indexTag >= item->tags.size()) return false;
+        hub_workshop::copy_text(pchValue, cchValueSize, item->tags[indexTag].first);
+        return true;
+    }
     auto res = get_query_ugc_tag(handle, index, indexTag);
     if (!res.has_value()) return false;
 
@@ -504,6 +651,11 @@ bool Steam_UGC::GetQueryUGCTagDisplayName( UGCQueryHandle_t handle, uint32 index
     if (handle == k_UGCQueryHandleInvalid) return false;
     if (!pchValue || !cchValueSize) return false;
 
+    if (const auto item = hub_item(handle, index)) {
+        if (indexTag >= item->tags.size()) return false;
+        hub_workshop::copy_text(pchValue, cchValueSize, item->tags[indexTag].second);
+        return true;
+    }
     auto res = get_query_ugc_tag(handle, index, indexTag);
     if (!res.has_value()) return false;
 
@@ -520,6 +672,10 @@ bool Steam_UGC::GetQueryUGCPreviewURL( UGCQueryHandle_t handle, uint32 index, ST
     if (handle == k_UGCQueryHandleInvalid) return false;
     if (!pchURL || !cchURLSize) return false;
 
+    if (const auto item = hub_item(handle, index)) {
+        hub_workshop::copy_text(pchURL, cchURLSize, item->preview_url);
+        return true;
+    }
     auto res = get_query_ugc(handle, index);
     if (!res.has_value()) return false;
 
@@ -538,6 +694,10 @@ bool Steam_UGC::GetQueryUGCMetadata( UGCQueryHandle_t handle, uint32 index, STEA
     if (handle == k_UGCQueryHandleInvalid) return false;
     if (!pchMetadata || !cchMetadatasize) return false;
 
+    if (const auto item = hub_item(handle, index)) {
+        hub_workshop::copy_text(pchMetadata, cchMetadatasize, item->metadata);
+        return true;
+    }
     auto res = get_query_ugc(handle, index);
     if (!res.has_value()) return false;
 
@@ -551,112 +711,94 @@ bool Steam_UGC::GetQueryUGCMetadata( UGCQueryHandle_t handle, uint32 index, STEA
 
 bool Steam_UGC::GetQueryUGCChildren( UGCQueryHandle_t handle, uint32 index, PublishedFileId_t* pvecPublishedFileID, uint32 cMaxEntries )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u] %u", handle, index, cMaxEntries);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    const auto item = hub_item(handle, index);
+    if (!item || (cMaxEntries && !pvecPublishedFileID)) return false;
+    std::copy_n(item->children.begin(), std::min<size_t>(item->children.size(), cMaxEntries), pvecPublishedFileID);
+    return true;
 }
 
 
 bool Steam_UGC::GetQueryUGCStatistic( UGCQueryHandle_t handle, uint32 index, EItemStatistic eStatType, uint64 *pStatValue )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u] %i", handle, index, (int)eStatType);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    const auto item = hub_item(handle, index);
+    if (!item || eStatType < 0 || static_cast<size_t>(eStatType) >= item->stats.size()) return false;
+    if (pStatValue) *pStatValue = item->stats[eStatType];
+    return true;
 }
 
 bool Steam_UGC::GetQueryUGCStatistic( UGCQueryHandle_t handle, uint32 index, EItemStatistic eStatType, uint32 *pStatValue )
 {
-    PRINT_DEBUG_TODO();
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    uint64 value{};
+    if (!GetQueryUGCStatistic(handle, index, eStatType, &value)) return false;
+    if (pStatValue) *pStatValue = static_cast<uint32>(std::min<uint64>(value, UINT32_MAX));
+    return true;
 }
 
 uint32 Steam_UGC::GetQueryUGCNumAdditionalPreviews( UGCQueryHandle_t handle, uint32 index )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u]", handle, index);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return 0;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return 0;
-    
-    return 0;
+    const auto item = hub_item(handle, index);
+    return item ? static_cast<uint32>(item->previews.size()) : 0;
 }
 
 
 bool Steam_UGC::GetQueryUGCAdditionalPreview( UGCQueryHandle_t handle, uint32 index, uint32 previewIndex, STEAM_OUT_STRING_COUNT(cchURLSize) char *pchURLOrVideoID, uint32 cchURLSize, STEAM_OUT_STRING_COUNT(cchOriginalFileNameSize) char *pchOriginalFileName, uint32 cchOriginalFileNameSize, EItemPreviewType *pPreviewType )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u] %u", handle, index, previewIndex);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    const auto item = hub_item(handle, index);
+    if (!item || previewIndex >= item->previews.size()) return false;
+    const auto &preview = item->previews[previewIndex];
+    hub_workshop::copy_text(pchURLOrVideoID, cchURLSize, preview.url);
+    hub_workshop::copy_text(pchOriginalFileName, cchOriginalFileNameSize, preview.file_name);
+    if (pPreviewType) *pPreviewType = preview.type;
+    return true;
 }
 
 bool Steam_UGC::GetQueryUGCAdditionalPreview( UGCQueryHandle_t handle, uint32 index, uint32 previewIndex, char *pchURLOrVideoID, uint32 cchURLSize, bool *hz )
 {
-    PRINT_DEBUG_TODO();
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    EItemPreviewType type{};
+    if (!GetQueryUGCAdditionalPreview(handle, index, previewIndex, pchURLOrVideoID, cchURLSize, nullptr, 0, &type)) return false;
+    if (hz) *hz = type == k_EItemPreviewType_Image; // pbIsImage in that SDK
+    return true;
 }
 
 uint32 Steam_UGC::GetQueryUGCNumKeyValueTags( UGCQueryHandle_t handle, uint32 index )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u]", handle, index);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return 0;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return 0;
-    
-    return 0;
+    const auto item = hub_item(handle, index);
+    return item ? static_cast<uint32>(item->kv_tags.size()) : 0;
 }
 
 
 bool Steam_UGC::GetQueryUGCKeyValueTag( UGCQueryHandle_t handle, uint32 index, uint32 keyValueTagIndex, STEAM_OUT_STRING_COUNT(cchKeySize) char *pchKey, uint32 cchKeySize, STEAM_OUT_STRING_COUNT(cchValueSize) char *pchValue, uint32 cchValueSize )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u] %u", handle, index, keyValueTagIndex);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
-    return false;
+    const auto item = hub_item(handle, index);
+    if (!item || keyValueTagIndex >= item->kv_tags.size()) return false;
+    hub_workshop::copy_text(pchKey, cchKeySize, item->kv_tags[keyValueTagIndex].first);
+    hub_workshop::copy_text(pchValue, cchValueSize, item->kv_tags[keyValueTagIndex].second);
+    return true;
 }
 
 bool Steam_UGC::GetQueryUGCKeyValueTag( UGCQueryHandle_t handle, uint32 index, const char *pchKey, STEAM_OUT_STRING_COUNT(cchValueSize) char *pchValue, uint32 cchValueSize )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu [%u] '%s'", handle, index, pchKey);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (handle == k_UGCQueryHandleInvalid) return false;
-
-    auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
-    if (ugc_queries.end() == request) return false;
-    
+    const auto item = hub_item(handle, index);
+    if (!item || !pchKey) return false;
+    for (const auto &tag : item->kv_tags) { // the first one with this key
+        if (tag.first != pchKey) continue;
+        hub_workshop::copy_text(pchValue, cchValueSize, tag.second);
+        return true;
+    }
     return false;
 }
 
@@ -733,152 +875,170 @@ bool Steam_UGC::ReleaseQueryUGCRequest( UGCQueryHandle_t handle )
 // Options to set for querying UGC
 bool Steam_UGC::AddRequiredTag( UGCQueryHandle_t handle, const char *pTagName )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pTagName) request->hub_request["requiredTags"].push_back(pTagName);
     return true;
 }
 
 bool Steam_UGC::AddRequiredTagGroup( UGCQueryHandle_t handle, const SteamParamStringArray_t *pTagGroups )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pTagGroups && pTagGroups->m_ppStrings) {
+        auto group = nlohmann::json::array();
+        for (int32 i = 0; i < pTagGroups->m_nNumStrings; ++i) {
+            if (pTagGroups->m_ppStrings[i]) group.push_back(pTagGroups->m_ppStrings[i]);
+        }
+        request->hub_request["tagGroups"].push_back(group);
+    }
     return true;
 }
 
 bool Steam_UGC::AddExcludedTag( UGCQueryHandle_t handle, const char *pTagName )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pTagName) request->hub_request["excludedTags"].push_back(pTagName);
     return true;
 }
 
 
 bool Steam_UGC::SetReturnOnlyIDs( UGCQueryHandle_t handle, bool bReturnOnlyIDs )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["onlyIds"] = bReturnOnlyIDs;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnKeyValueTags( UGCQueryHandle_t handle, bool bReturnKeyValueTags )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["kvTags"] = bReturnKeyValueTags;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnLongDescription( UGCQueryHandle_t handle, bool bReturnLongDescription )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["longDescription"] = bReturnLongDescription;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnMetadata( UGCQueryHandle_t handle, bool bReturnMetadata )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["metadata"] = bReturnMetadata;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnChildren( UGCQueryHandle_t handle, bool bReturnChildren )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["children"] = bReturnChildren;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnAdditionalPreviews( UGCQueryHandle_t handle, bool bReturnAdditionalPreviews )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["previews"] = bReturnAdditionalPreviews;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnTotalOnly( UGCQueryHandle_t handle, bool bReturnTotalOnly )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["totalOnly"] = bReturnTotalOnly;
     return true;
 }
 
 
 bool Steam_UGC::SetReturnPlaytimeStats( UGCQueryHandle_t handle, uint32 unDays )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["playtimeDays"] = unDays;
     return true;
 }
 
 
 bool Steam_UGC::SetLanguage( UGCQueryHandle_t handle, const char *pchLanguage )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["language"] = hub_workshop::language(pchLanguage);
     return true;
 }
 
@@ -914,13 +1074,14 @@ bool Steam_UGC::SetAdminQuery( UGCUpdateHandle_t handle, bool bAdminQuery )
 // Options only for querying user UGC
 bool Steam_UGC::SetCloudFileNameFilter( UGCQueryHandle_t handle, const char *pMatchCloudFileName )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pMatchCloudFileName) request->hub_request["cloudFileName"] = pMatchCloudFileName;
     return true;
 }
 
@@ -928,76 +1089,84 @@ bool Steam_UGC::SetCloudFileNameFilter( UGCQueryHandle_t handle, const char *pMa
 // Options only for querying all UGC
 bool Steam_UGC::SetMatchAnyTag( UGCQueryHandle_t handle, bool bMatchAnyTag )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["matchAnyTag"] = bMatchAnyTag;
     return true;
 }
 
 
 bool Steam_UGC::SetSearchText( UGCQueryHandle_t handle, const char *pSearchText )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pSearchText) request->hub_request["searchText"] = pSearchText;
     return true;
 }
 
 
 bool Steam_UGC::SetRankedByTrendDays( UGCQueryHandle_t handle, uint32 unDays )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["trendDays"] = unDays;
     return true;
 }
 
 
 bool Steam_UGC::AddRequiredKeyValueTag( UGCQueryHandle_t handle, const char *pKey, const char *pValue )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    if (pKey) request->hub_request["requiredKvTags"].push_back({ {"key", pKey}, {"value", pValue ? pValue : ""} });
     return true;
 }
 
 bool Steam_UGC::SetTimeCreatedDateRange( UGCQueryHandle_t handle, RTime32 rtStart, RTime32 rtEnd )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["createdFrom"] = rtStart;
+    request->hub_request["createdTo"] = rtEnd;
     return true;
 }
 
 bool Steam_UGC::SetTimeUpdatedDateRange( UGCQueryHandle_t handle, RTime32 rtStart, RTime32 rtEnd )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (handle == k_UGCQueryHandleInvalid) return false;
 
     auto request = std::find_if(ugc_queries.begin(), ugc_queries.end(), [&handle](struct UGC_query const& item) { return item.handle == handle; });
     if (ugc_queries.end() == request) return false;
-    
+
+    request->hub_request["updatedFrom"] = rtStart;
+    request->hub_request["updatedTo"] = rtEnd;
     return true;
 }
 
@@ -1298,6 +1467,28 @@ SteamAPICall_t Steam_UGC::GetUserItemVote( PublishedFileId_t nPublishedFileID )
 {
     PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (nPublishedFileID != k_PublishedFileIdInvalid && hub_has_workshop()) {
+        const auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::workshop, "GET", "/api/workshop/" + std::to_string(nPublishedFileID) + "/vote", "", 25, [this, alive, api, nPublishedFileID](const classic_hub::Reply &reply) {
+            GetUserItemVoteResult_t data{};
+            data.m_nPublishedFileId = nPublishedFileID;
+            data.m_eResult = k_EResultFail;
+            if (reply.ok()) {
+                try {
+                    const auto json = nlohmann::json::parse(reply.body);
+                    data.m_bVotedUp = json.at("up").get<bool>();
+                    data.m_bVotedDown = json.at("down").get<bool>();
+                    data.m_eResult = k_EResultOK;
+                } catch (...) {}
+            }
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
     if (nPublishedFileID == k_PublishedFileIdInvalid || !settings->isModInstalled(nPublishedFileID)) return k_uAPICallInvalid; // TODO is this correct
 
     auto mod  = settings->getMod(nPublishedFileID);

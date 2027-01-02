@@ -10,6 +10,8 @@
  *            steam levels of us and all friends, and which of them have a nickname (only its length and a checksum)
  *        relay_test global [days of history, default 3] [names of stats...]
  *            how many players have each achievement, and stats added up over all players
+ *        relay_test workshop [text to search for]
+ *            best rated items and the ones that match the text, our subscriptions, and the best item's details, vote and files
  */
 #include <windows.h>
 #include <cstdio>
@@ -165,6 +167,98 @@ static void global(ISteamUserStats *stats, int days, const std::vector<std::stri
     }
 }
 
+static unsigned checksum(const char *data, size_t size)
+{
+    unsigned sum = 2166136261u; // fnv-1a
+    for (size_t i = 0; i < size; ++i) sum = (sum ^ (unsigned char)data[i]) * 16777619u;
+    return sum;
+}
+
+static void say_item(const char *what, const SteamUGCDetails_t &d)
+{
+    SAY("%s %llu result %d, owner %llu, apps %u %u, votes %u %u, score %.3f, created %u, updated %u, size %d, preview %d, title %zu bytes %08x, "
+        "description %zu bytes, tags '%s', file %llu, picture %llu, name '%s'\n",
+        what, d.m_nPublishedFileId, (int)d.m_eResult, d.m_ulSteamIDOwner, d.m_nCreatorAppID, d.m_nConsumerAppID, d.m_unVotesUp, d.m_unVotesDown, d.m_flScore,
+        d.m_rtimeCreated, d.m_rtimeUpdated, d.m_nFileSize, d.m_nPreviewFileSize, strlen(d.m_rgchTitle), checksum(d.m_rgchTitle, strlen(d.m_rgchTitle)),
+        strlen(d.m_rgchDescription), d.m_rgchTags, d.m_hFile, d.m_hPreviewFile, d.m_pchFileName);
+}
+
+static std::vector<SteamUGCDetails_t> say_query(ISteamUGC *ugc, const char *what, UGCQueryHandle_t query, std::string *cursor = nullptr)
+{
+    std::vector<SteamUGCDetails_t> items{};
+    SteamUGCQueryCompleted_t done{};
+    const auto start = GetTickCount();
+    const bool answered = wait(ugc->SendQueryUGCRequest(query), done);
+    SAY("query %s: answered %d, result %d, %u of %u after %lu ms\n", what, (int)answered, (int)done.m_eResult, done.m_unNumResultsReturned,
+        done.m_unTotalMatchingResults, GetTickCount() - start);
+    if (cursor) *cursor = done.m_rgchNextCursor;
+    for (uint32 i = 0; i < done.m_unNumResultsReturned; ++i) {
+        SteamUGCDetails_t details{};
+        if (!ugc->GetQueryUGCResult(query, i, &details)) { SAY("no item %u\n", i); continue; }
+        items.push_back(details);
+        uint64 subscriptions = 0;
+        ugc->GetQueryUGCStatistic(query, i, k_EItemStatistic_NumSubscriptions, &subscriptions);
+        char url[1024]{};
+        ugc->GetQueryUGCPreviewURL(query, i, url, sizeof(url));
+        if (i < 3) SAY("  subscriptions %llu, %u tags, picture url %zu bytes\n", subscriptions, ugc->GetQueryUGCNumTags(query, i), strlen(url));
+        say_item(what, details);
+    }
+    SteamUGCDetails_t past{};
+    if (ugc->GetQueryUGCResult(query, done.m_unNumResultsReturned, &past)) SAY("an item past the end\n");
+    ugc->ReleaseQueryUGCRequest(query);
+    return items;
+}
+
+static void say_file(ISteamRemoteStorage *storage, const char *what, UGCHandle_t handle)
+{
+    RemoteStorageDownloadUGCResult_t done{};
+    const auto start = GetTickCount();
+    const bool answered = wait(storage->UGCDownload(handle, 0), done, 120000);
+    SAY("file %s %llu: answered %d, result %d, app %u, owner %llu, %d bytes, '%s' after %lu ms", what, handle, (int)answered, (int)done.m_eResult, done.m_nAppID,
+        done.m_ulSteamIDOwner, done.m_nSizeInBytes, done.m_pchFileName, GetTickCount() - start);
+    if (answered && done.m_eResult == k_EResultOK) {
+        std::string data(done.m_nSizeInBytes, '\0');
+        int got = 0;
+        while (got < done.m_nSizeInBytes) { // in pieces, like games do with big ones
+            const int part = storage->UGCRead(handle, &data[got], min(100000, done.m_nSizeInBytes - got), got, k_EUGCRead_ContinueReadingUntilFinished);
+            if (part <= 0) break;
+            got += part;
+        }
+        SAY(", read %d, checksum %08x, again %d", got, checksum(data.data(), got), storage->UGCRead(handle, &data[0], 1, 0, k_EUGCRead_ContinueReadingUntilFinished));
+    }
+    SAY("\n");
+}
+
+static void workshop(ISteamUGC *ugc, ISteamRemoteStorage *storage, ISteamUser *me, AppId_t app, const char *search)
+{
+    std::string cursor{};
+    const auto best = say_query(ugc, "best", ugc->CreateQueryAllUGCRequest(k_EUGCQuery_RankedByVote, k_EUGCMatchingUGCType_Items, app, app, 1u));
+    say_query(ugc, "new", ugc->CreateQueryAllUGCRequest(k_EUGCQuery_RankedByPublicationDate, k_EUGCMatchingUGCType_Items, app, app, "*"), &cursor);
+    if (!cursor.empty()) say_query(ugc, "newer", ugc->CreateQueryAllUGCRequest(k_EUGCQuery_RankedByPublicationDate, k_EUGCMatchingUGCType_Items, app, app, cursor.c_str()));
+    if (search) {
+        const auto query = ugc->CreateQueryAllUGCRequest(k_EUGCQuery_RankedByTextSearch, k_EUGCMatchingUGCType_Items, app, app, 1u);
+        ugc->SetSearchText(query, search);
+        say_query(ugc, "search", query);
+    }
+    say_query(ugc, "subscribed", ugc->CreateQueryUserUGCRequest(me->GetSteamID().GetAccountID(), k_EUserUGCList_Subscribed, k_EUGCMatchingUGCType_Items,
+        k_EUserUGCListSortOrder_SubscriptionDateDesc, app, app, 1));
+    if (best.empty()) return;
+
+    const auto &first = best[0];
+    PublishedFileId_t ids[] = { first.m_nPublishedFileId, 999 };
+    say_query(ugc, "certain", ugc->CreateQueryUGCDetailsRequest(ids, 2));
+    RemoteStorageGetPublishedFileDetailsResult_t old{};
+    const bool answered = wait(storage->GetPublishedFileDetails(first.m_nPublishedFileId, 0), old);
+    SAY("old details: answered %d, result %d, file %llu, name '%s', title %08x\n", (int)answered, (int)old.m_eResult, old.m_hFile, old.m_pchFileName,
+        checksum(old.m_rgchTitle, strlen(old.m_rgchTitle)));
+    GetUserItemVoteResult_t vote{};
+    const bool voted = wait(ugc->GetUserItemVote(first.m_nPublishedFileId), vote);
+    SAY("vote: answered %d, result %d, up %d, down %d, skipped %d\n", (int)voted, (int)vote.m_eResult, (int)vote.m_bVotedUp, (int)vote.m_bVotedDown, (int)vote.m_bVoteSkipped);
+    say_file(storage, "picture", first.m_hPreviewFile);
+    say_file(storage, "item", first.m_hFile);
+    say_file(storage, "nothing", 123);
+}
+
 static std::vector<std::pair<CSteamID, int>> level_updates{};
 
 static void profiles(ISteamFriends *friends, ISteamUser *me)
@@ -245,6 +339,13 @@ int main(int argc, char **argv)
 
     if (argc > 1 && !strcmp(argv[1], "global")) {
         global(stats, argc > 2 ? atoi(argv[2]) : 3, argc > 3 ? std::vector<std::string>(argv + 3, argv + argc) : std::vector<std::string>{});
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "workshop")) {
+        workshop(client->GetISteamUGC(user, steam_pipe, STEAMUGC_INTERFACE_VERSION), client->GetISteamRemoteStorage(user, steam_pipe, STEAMREMOTESTORAGE_INTERFACE_VERSION),
+            client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION), utils->GetAppID(), argc > 2 ? argv[2] : nullptr);
         SAY("done\n");
         return 0;
     }

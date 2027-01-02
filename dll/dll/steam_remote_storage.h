@@ -41,6 +41,7 @@ struct Downloaded_File {
         AfterFileShare, // attempted download after a call to Steam_Remote_Storage::FileShare()
         AfterSendQueryUGCRequest, // attempted download after a call to Steam_UGC::SendQueryUGCRequest()
         FromUGCDownloadToLocation, // attempted download via Steam_Remote_Storage::UGCDownloadToLocation()
+        FromHub, // a real steam file, downloaded through the hub
     };
 
 private:
@@ -60,7 +61,9 @@ public:
 
     // *** used when source = FromUGCDownloadToLocation only
     std::string download_to_location_fullpath{};
-    
+
+    // *** used when source = FromHub only
+    std::string content{};
 };
 
 class Steam_Remote_Storage :
@@ -94,6 +97,23 @@ private:
     std::map<UGCHandle_t, std::string> shared_files{};
     std::map<UGCHandle_t, struct Downloaded_File> downloaded_files{};
     
+    // real shared files, asked for through the hub. What's known about one stays, games get pointers to the name.
+    struct Hub_File {
+        bool known{};
+        bool loading{};
+        AppId_t app{};
+        uint64 owner{};
+        std::string name{};
+        int32 size{};
+    };
+    std::map<UGCHandle_t, Hub_File> hub_files{};
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+
+    // location is empty when the game reads it with UGCRead()
+    SteamAPICall_t hub_download(UGCHandle_t handle, const std::string &location);
+    void finish_hub_download(SteamAPICall_t api, UGCHandle_t handle, EResult result, std::string content, const std::string &location);
+    bool hub_download_progress(UGCHandle_t handle, int32 &downloaded, int32 &expected);
+
     bool steam_cloud_enabled = true;
 
     common_helpers::ForgettableMemory<std::string> requests_GetFileNameAndSize{};

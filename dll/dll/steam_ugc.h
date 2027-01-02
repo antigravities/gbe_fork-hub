@@ -20,6 +20,7 @@
 
 #include "base.h"
 #include "ugc_remote_storage_bridge.h"
+#include "hub_workshop.h"
 
 enum EQueryType {
 	eUserUGCRequest = 0,
@@ -41,6 +42,14 @@ struct UGC_query {
     bool admin_query = false; // added in sdk 1.60 (currently unused)
     std::string min_branch{}; // added in sdk 1.60 (currently unused)
     std::string max_branch{}; // added in sdk 1.60 (currently unused)
+
+    // the real workshop, from the hub
+    nlohmann::json hub_request = nlohmann::json::object();
+    bool hub_cant{};      // steam has no such query
+    bool other_user{};    // about someone else, the installed mods say nothing about that
+    bool installed_do{};  // the installed mods are an answer too when the hub has none
+    bool from_hub{};      // results are in hub_items and not in results
+    std::vector<hub_workshop::Item> hub_items{};
 };
 
 class Steam_UGC :
@@ -85,6 +94,14 @@ private:
     std::vector<struct UGC_query> ugc_queries{};
     std::set<PublishedFileId_t> favorites{};
     std::set<PublishedFileId_t> subscribed_disabled{};
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+
+    struct UGC_query *find_query(UGCQueryHandle_t handle);
+    // nullptr when the query isn't from the hub or has no such item
+    const hub_workshop::Item *hub_item(UGCQueryHandle_t handle, uint32 index);
+    SteamAPICall_t send_hub_query(const struct UGC_query &request);
+    void query_installed_mods(struct UGC_query *request, SteamUGCQueryCompleted_t &data);
+    SteamAPICall_t finish_details_request(SteamAPICall_t api, PublishedFileId_t id, const hub_workshop::Item *item, IUgcItfVersion ver);
 
     UGCQueryHandle_t new_ugc_query(
         EQueryType query_type,
@@ -109,6 +126,7 @@ private:
     SteamAPICall_t internal_RequestUGCDetails( PublishedFileId_t nPublishedFileID, uint32 unMaxAgeSeconds, IUgcItfVersion ver );
 
 public:
+    ~Steam_UGC();
     Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *ugc_bridge, class Local_Storage *local_storage, class SteamCallResults *callback_results, class SteamCallBacks *callbacks);
 
 

@@ -16,6 +16,13 @@
    <http://www.gnu.org/licenses/>.  */
 
 #include "dll/steam_remote_storage.h"
+#include "dll/hub_workshop.h"
+#include "dll/classic_hub.h"
+
+static bool hub_has_workshop()
+{
+    return classic_hub::known_support(classic_hub::feature::workshop) != classic_hub::Support::no;
+}
 
 
 Downloaded_File::Downloaded_File(DownloadSource src)
@@ -66,6 +73,10 @@ Steam_Remote_Storage::Steam_Remote_Storage(class Settings *settings, class Ugc_R
 
 Steam_Remote_Storage::~Steam_Remote_Storage()
 {
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false;
+    }
 	this->run_every_runcb->remove(&Steam_Remote_Storage::steam_run_every_runcb, this);
 }
 
@@ -425,6 +436,96 @@ bool Steam_Remote_Storage::SetCloudEnabledThisApp( bool bEnabled )
 
 // user generated content
 
+SteamAPICall_t Steam_Remote_Storage::hub_download(UGCHandle_t handle, const std::string &location)
+{
+    const auto api = callback_results->reserveCallResult();
+    hub_files[handle].loading = true;
+    auto alive = hub_alive;
+    const auto path = "/api/ugc/" + std::to_string(handle);
+    classic_hub::request_async(classic_hub::feature::workshop, "GET", path, "", 25, [this, alive, api, handle, path, location](const classic_hub::Reply &reply) {
+        EResult result = reply.support == classic_hub::Support::no ? k_EResultFileNotFound : k_EResultFail;
+        {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            if (reply.ok()) {
+                try {
+                    const auto json = nlohmann::json::parse(reply.body);
+                    result = static_cast<EResult>(json.at("result").get<int>());
+                    if (result == k_EResultOK) {
+                        Hub_File info{};
+                        info.known = true;
+                        info.loading = true;
+                        info.app = json.at("appId").get<uint32>();
+                        info.owner = json.at("owner").get<uint64>();
+                        info.name = json.at("fileName").get<std::string>();
+                        info.size = static_cast<int32>(json.at("size").get<uint32>());
+                        auto &file = hub_files[handle];
+                        if (!file.known) file = std::move(info);
+                    }
+                } catch (...) {
+                    result = k_EResultFail;
+                }
+            }
+            if (result != k_EResultOK) return finish_hub_download(api, handle, result, {}, location);
+        }
+        classic_hub::request_async(classic_hub::feature::workshop, "GET", path + "/file", "", 600, [this, alive, api, handle, location](const classic_hub::Reply &reply) {
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            const bool whole = reply.ok() && reply.body.size() == static_cast<size_t>(hub_files[handle].size);
+            finish_hub_download(api, handle, whole ? k_EResultOK : k_EResultFail, whole ? reply.body : std::string(), location);
+        });
+    });
+    return api;
+}
+
+void Steam_Remote_Storage::finish_hub_download(SteamAPICall_t api, UGCHandle_t handle, EResult result, std::string content, const std::string &location)
+{
+    auto &file = hub_files[handle];
+    file.loading = false;
+
+    RemoteStorageDownloadUGCResult_t data{};
+    data.m_hFile = handle;
+    data.m_eResult = result;
+    data.m_nAppID = file.known ? file.app : settings->get_local_game_id().AppID();
+    if (result == k_EResultOK) {
+        data.m_ulSteamIDOwner = file.owner;
+        data.m_nSizeInBytes = file.size;
+        hub_workshop::copy_text(data.m_pchFileName, sizeof(data.m_pchFileName), file.name);
+
+        if (!location.empty()) {
+            try {
+                const auto target = std::filesystem::u8path(location);
+                if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
+                std::ofstream out(target, std::ios::binary | std::ios::trunc);
+                out.write(content.data(), content.size());
+                out.close();
+                if (!out) data.m_eResult = k_EResultDiskFull;
+            } catch (...) {
+                data.m_eResult = k_EResultFail;
+            }
+        }
+        if (data.m_eResult == k_EResultOK) {
+            auto [ele_itr, _] = downloaded_files.insert_or_assign(handle, Downloaded_File::DownloadSource::FromHub);
+            auto &ele = ele_itr->second;
+            ele.file = file.name;
+            ele.total_size = content.size();
+            ele.content = std::move(content);
+        }
+    }
+    PRINT_DEBUG("file %llu from the hub: result %i, %i bytes", handle, (int)data.m_eResult, data.m_nSizeInBytes);
+    callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+}
+
+bool Steam_Remote_Storage::hub_download_progress(UGCHandle_t handle, int32 &downloaded, int32 &expected)
+{
+    auto file = hub_files.find(handle);
+    if (hub_files.end() == file || !file->second.known) return false;
+    expected = file->second.size;
+    downloaded = file->second.loading ? 0 : expected; // it arrives in one piece
+    return true;
+}
+
 // Downloads a UGC file.  A priority value of 0 will download the file immediately,
 // otherwise it will wait to download the file until all downloads with a lower priority
 // value are completed.  Downloads with equal priority will occur simultaneously.
@@ -472,6 +573,8 @@ SteamAPICall_t Steam_Remote_Storage::UGCDownload( UGCHandle_t hContent, uint32 u
         ele.file = mod_name;
         ele.total_size = mod_size;
         ele.mod_query_info = query_res.value();
+    } else if (hub_has_workshop()) {
+        return hub_download(hContent, {});
     } else {
         data.m_eResult = k_EResultFileNotFound; //TODO: not sure if this is the right result
     }
@@ -493,18 +596,24 @@ SteamAPICall_t Steam_Remote_Storage::UGCDownload( UGCHandle_t hContent )
 // or if the transfer hasn't started yet, so be careful to check for that before dividing to get a percentage
 bool Steam_Remote_Storage::GetUGCDownloadProgress( UGCHandle_t hContent, int32 *pnBytesDownloaded, int32 *pnBytesExpected )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu", hContent);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
-    return false;
+    int32 downloaded = 0, expected = 0;
+    const bool known = hub_download_progress(hContent, downloaded, expected);
+    if (pnBytesDownloaded) *pnBytesDownloaded = downloaded;
+    if (pnBytesExpected) *pnBytesExpected = expected;
+    return known;
 }
 
 bool Steam_Remote_Storage::GetUGCDownloadProgress( UGCHandle_t hContent, uint32 *pnBytesDownloaded, uint32 *pnBytesExpected )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%llu", hContent);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    
-    return false;
+    int32 downloaded = 0, expected = 0;
+    const bool known = hub_download_progress(hContent, downloaded, expected);
+    if (pnBytesDownloaded) *pnBytesDownloaded = downloaded;
+    if (pnBytesExpected) *pnBytesExpected = expected;
+    return known;
 }
 
 
@@ -538,7 +647,16 @@ bool Steam_Remote_Storage::GetUGCDetails( UGCHandle_t hContent, AppId_t *pnAppID
 
         return true;
     }
-    
+
+    auto real = hub_files.find(hContent);
+    if (real != hub_files.end() && real->second.known) {
+        if (pnAppID) *pnAppID = real->second.app;
+        if (ppchName) *ppchName = const_cast<char *>(real->second.name.c_str());
+        if (pnFileSizeInBytes) *pnFileSizeInBytes = real->second.size;
+        if (pSteamIDOwner) *pSteamIDOwner = CSteamID(real->second.owner);
+        return true;
+    }
+
     return false;
 }
 
@@ -598,6 +716,14 @@ int32 Steam_Remote_Storage::UGCRead( UGCHandle_t hContent, void *pvData, int32 c
     }
     break;
     
+    case Downloaded_File::DownloadSource::FromHub: {
+        total_size = dwf.total_size;
+        read_data = cOffset < dwf.content.size() ? static_cast<int>(std::min<size_t>(cubDataToRead, dwf.content.size() - cOffset)) : 0;
+        if (read_data && !pvData) return -1;
+        if (read_data) memcpy(pvData, dwf.content.data() + cOffset, read_data);
+    }
+    break;
+
     default:
         PRINT_DEBUG("  unhandled download source %i", (int)dwf.get_source());
         return -1; //TODO: is this the right return value?
@@ -816,36 +942,58 @@ SteamAPICall_t Steam_Remote_Storage::GetPublishedFileDetails( PublishedFileId_t 
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (unPublishedFileId == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
     
-    RemoteStorageGetPublishedFileDetailsResult_t data{};
-    data.m_nPublishedFileId = unPublishedFileId;
+    // what the emulator can say without steam
+    const auto installed = [this, unPublishedFileId] {
+        RemoteStorageGetPublishedFileDetailsResult_t data{};
+        data.m_nPublishedFileId = unPublishedFileId;
+    
+        if (settings->isModInstalled(unPublishedFileId)) {
+            auto mod = settings->getMod(unPublishedFileId);
+            data.m_eResult = EResult::k_EResultOK;
+            data.m_bAcceptedForUse = mod.acceptedForUse;
+            data.m_bBanned = mod.banned;
+            data.m_bTagsTruncated = mod.tagsTruncated;
+            data.m_eFileType = mod.fileType;
+            data.m_eVisibility = mod.visibility;
+            data.m_hFile = mod.handleFile;
+            data.m_hPreviewFile = mod.handlePreviewFile;
+            data.m_nConsumerAppID = settings->get_local_game_id().AppID(); // TODO is this correct?
+            data.m_nCreatorAppID = settings->get_local_game_id().AppID(); // TODO is this correct?
+            data.m_nFileSize = mod.primaryFileSize;
+            data.m_nPreviewFileSize = mod.previewFileSize;
+            data.m_rtimeCreated = mod.timeCreated;
+            data.m_rtimeUpdated = mod.timeUpdated;
+            data.m_ulSteamIDOwner = mod.steamIDOwner;
+            
+            mod.primaryFileName.copy(data.m_pchFileName, sizeof(data.m_pchFileName) - 1);
+            mod.description.copy(data.m_rgchDescription, sizeof(data.m_rgchDescription) - 1);
+            mod.tags.copy(data.m_rgchTags, sizeof(data.m_rgchTags) - 1);
+            mod.title.copy(data.m_rgchTitle, sizeof(data.m_rgchTitle) - 1);
+            mod.workshopItemURL.copy(data.m_rgchURL, sizeof(data.m_rgchURL) - 1);
+        } else {
+            data.m_eResult = EResult::k_EResultFail; // TODO is this correct?
+        }
+        return data;
+    };
 
-    if (settings->isModInstalled(unPublishedFileId)) {
-        auto mod = settings->getMod(unPublishedFileId);
-        data.m_eResult = EResult::k_EResultOK;
-        data.m_bAcceptedForUse = mod.acceptedForUse;
-        data.m_bBanned = mod.banned;
-        data.m_bTagsTruncated = mod.tagsTruncated;
-        data.m_eFileType = mod.fileType;
-        data.m_eVisibility = mod.visibility;
-        data.m_hFile = mod.handleFile;
-        data.m_hPreviewFile = mod.handlePreviewFile;
-        data.m_nConsumerAppID = settings->get_local_game_id().AppID(); // TODO is this correct?
-        data.m_nCreatorAppID = settings->get_local_game_id().AppID(); // TODO is this correct?
-        data.m_nFileSize = mod.primaryFileSize;
-        data.m_nPreviewFileSize = mod.previewFileSize;
-        data.m_rtimeCreated = mod.timeCreated;
-        data.m_rtimeUpdated = mod.timeUpdated;
-        data.m_ulSteamIDOwner = mod.steamIDOwner;
-        
-        mod.primaryFileName.copy(data.m_pchFileName, sizeof(data.m_pchFileName) - 1);
-        mod.description.copy(data.m_rgchDescription, sizeof(data.m_rgchDescription) - 1);
-        mod.tags.copy(data.m_rgchTags, sizeof(data.m_rgchTags) - 1);
-        mod.title.copy(data.m_rgchTitle, sizeof(data.m_rgchTitle) - 1);
-        mod.workshopItemURL.copy(data.m_rgchURL, sizeof(data.m_rgchURL) - 1);
-    } else {
-        data.m_eResult = EResult::k_EResultFail; // TODO is this correct?
+    if (hub_has_workshop()) {
+        const auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::workshop, "POST", hub_workshop::query_path(settings->get_local_game_id().AppID()), hub_workshop::details_body(unPublishedFileId), 25, [this, alive, api, installed](const classic_hub::Reply &reply) {
+            hub_workshop::Answer answer{};
+            const bool found = reply.ok() && hub_workshop::parse(reply.body, answer) && answer.items.size() == 1;
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            RemoteStorageGetPublishedFileDetailsResult_t data{};
+            if (found) hub_workshop::fill_details(answer.items[0], data);
+            else data = installed();
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
     }
 
+    auto data = installed();
     auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
     callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
     return ret;
@@ -1211,6 +1359,8 @@ SteamAPICall_t Steam_Remote_Storage::UGCDownloadToLocation( UGCHandle_t hContent
         ele.mod_query_info = query_res.value();
         ele.download_to_location_fullpath = pchLocation;
         
+    } else if (hub_has_workshop()) {
+        return hub_download(hContent, pchLocation);
     } else {
         data.m_eResult = k_EResultFileNotFound; //TODO: not sure if this is the right result
     }
