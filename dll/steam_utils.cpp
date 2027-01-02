@@ -48,6 +48,8 @@ bool Steam_Utils::open_keyboard(bool floating, const nlohmann::json &body)
 {
     // the game wants to know right away whether there is a keyboard
     if (!run_every_runcb || classic_hub::known_support(classic_hub::feature::keyboard) != classic_hub::Support::yes) return false;
+    // Only one at a time. Some games ask for the keyboard again and again while a text field is selected.
+    if (hub_keyboard.open) return floating && hub_keyboard.floating;
 
     hub_keyboard = {};
     hub_keyboard.open = true;

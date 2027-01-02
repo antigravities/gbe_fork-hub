@@ -19,6 +19,7 @@
  *            a text prompt, one to cancel, one that closes by itself, then the keyboard
  */
 #include <windows.h>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -27,7 +28,17 @@
 
 static FILE *out = nullptr;
 
-#define SAY(...) do { printf(__VA_ARGS__); if (out) { fprintf(out, __VA_ARGS__); fflush(out); } } while (0)
+static void SAY(const char *format, ...)
+{
+    for (FILE *to : { stdout, out }) {
+        if (!to) continue;
+        va_list args;
+        va_start(args, format);
+        vfprintf(to, format, args);
+        va_end(args);
+        fflush(to);
+    }
+}
 
 static std::string steamclient_path()
 {
@@ -412,6 +423,8 @@ static void keyboard(const char *text)
     utils->DismissGamepadTextInput();
     wait_closed(5000);
     SAY("keyboard: %d\n", (int)utils->ShowFloatingGamepadTextInput(k_EFloatingGamepadTextInputModeModeSingleLine, 0, 0, 100, 50));
+    SAY("again: %d, text at the same time: %d\n", (int)utils->ShowFloatingGamepadTextInput(k_EFloatingGamepadTextInputModeModeSingleLine, 0, 0, 100, 50),
+        (int)utils->ShowGamepadTextInput(k_EGamepadTextInputModeNormal, k_EGamepadTextInputLineModeSingleLine, "not now", 0, ""));
     wait_closed(60000);
 }
 
