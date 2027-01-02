@@ -308,6 +308,14 @@ int main(int argc, char **argv)
     const auto path = steamclient_path();
     const auto dll = path.empty() ? nullptr : LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     SAY("steamclient: %s %s\n", path.c_str(), dll ? "loaded" : "NOT LOADED");
+    for (int i = 1; i < argc; ++i) SAY("argument '%s'\n", argv[i]);
+    // some launchers put options of the game in front of ours
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop")) continue;
+        argv += i - 1;
+        argc -= i - 1;
+        break;
+    }
     if (!dll) return 1;
 
     const auto create = (void *(*)(const char *, int *))GetProcAddress(dll, "CreateInterface");
