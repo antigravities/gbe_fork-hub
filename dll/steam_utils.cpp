@@ -156,8 +156,11 @@ bool Steam_Utils::IsAPICallCompleted( SteamAPICall_t hSteamAPICall, bool *pbFail
         return true;
     }
 
-    if (!callback_results->exists(hSteamAPICall)) return false;
-    return true; //all api calls "complete" right away
+    if (callback_results->pending(hSteamAPICall)) return false;
+    // A call that's unknown is done too: its result was already handed out, or there never was one. Real steam says so as
+    // well, Race The Sun waits for that with the handle 0 and with calls whose result it has already got.
+    if (!callback_results->exists(hSteamAPICall) && pbFailed) *pbFailed = true;
+    return true;
 }
 
 ESteamAPICallFailure Steam_Utils::GetAPICallFailureReason( SteamAPICall_t hSteamAPICall )

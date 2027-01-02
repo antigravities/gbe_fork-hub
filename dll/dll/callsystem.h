@@ -71,6 +71,8 @@ public:
 
     void addCallBack(SteamAPICall_t api_call, class CCallbackBase *cb);
 
+    // it was made, but there is no result yet
+    bool pending(SteamAPICall_t api_call) const;
     bool exists(SteamAPICall_t api_call) const;
 
     bool callback_result(SteamAPICall_t api_call, void *copy_to, unsigned int size);

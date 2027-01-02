@@ -104,6 +104,14 @@ void SteamCallResults::addCallBack(SteamAPICall_t api_call, class CCallbackBase 
     }
 }
 
+bool SteamCallResults::pending(SteamAPICall_t api_call) const
+{
+    auto cr = std::find_if(callresults.begin(), callresults.end(), [api_call](struct Steam_Call_Result const& item) {
+        return item.api_call == api_call;
+    });
+    return callresults.end() != cr && !cr->call_completed();
+}
+
 bool SteamCallResults::exists(SteamAPICall_t api_call) const
 {
     auto cr = std::find_if(callresults.begin(), callresults.end(), [api_call](struct Steam_Call_Result const& item) {
