@@ -382,7 +382,12 @@ local function cmake_build(dep_folder, arch_iden, extra_cmd_defs, c_flags_init, 
     if #cxxflags_init_str > 0 then
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_INIT "' .. cxxflags_init_str .. '" )\n'
     end
-    if string.match(_ACTION, 'vs.+') then -- because libssq doesn't care about CMAKE_C/XX_FLAGS_INIT
+    if os.getenv("GBE_TOOLCHAIN_" .. arch_iden) then
+        -- with a single-config generator like ninja, ${CMAKE_C_FLAGS_RELEASE} is still empty here. Depending on the dep's
+        -- CMake policies, this then replaces cmake's defaults (/O2 /Ob2 /DNDEBUG), so spell them out
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG /MT /D_MT" ) \n'
+        toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_RELEASE "/O2 /Ob2 /DNDEBUG /MT /D_MT" ) \n'
+    elseif string.match(_ACTION, 'vs.+') then -- because libssq doesn't care about CMAKE_C/XX_FLAGS_INIT
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_C_FLAGS_RELEASE  "${CMAKE_C_FLAGS_RELEASE} /MT /D_MT" ) \n'
         toolchain_file_content = toolchain_file_content .. 'set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /MT /D_MT" ) \n'
     end

@@ -1,5 +1,9 @@
 # Building gbe_fork for Windows 7 with clang-cl on Linux (arm64)
 
+`.github/workflows/hub-build.yml` does all of this on GitHub for every push to `dev`. The dlls are in the run's artifact,
+and a `hub-*` tag also makes a release with them. The built dependencies and the compiler cache are kept between runs.
+Microsoft's files are not, they're downloaded from Microsoft every time.
+
 This documents exactly how the Windows 7 compatible x86 + x64 builds of gbe_fork were produced on
 2026-10-24, cross-compiled from an arm64 Linux SBC (Armbian 26.8.3 "resolute", Ubuntu base, 8 cores, 7.6 GB RAM).
 An agent should be able to follow it top to bottom to reproduce the build.
@@ -230,13 +234,17 @@ R=gbe_fork-win7-clangcl; mkdir -p $R && cp -r build-clangcl/win/ninja/release $R
    type for win8+; SDL looks up `CoIncrementMTAUsage` at runtime anyway) and `SDL_TESTS=OFF`, `SDL_EXAMPLES=OFF`
    (the tests link a unix `m` lib).
 
+5. `cmake_build()`: when cross building, the per-dep toolchain file spells out `/O2 /Ob2 /DNDEBUG`. With Ninja it used to
+   replace cmake's release flags instead of adding to them. That left opus and portaudio unoptimized, and with CMake 4.5
+   every dependency.
+
 `premake5.lua`:
-5. if env `GBE_WIN7_XINPUT` is set, link `Xinput9_1_0` instead of `Xinput`. The SDK's `Xinput.lib` binds to
+6. if env `GBE_WIN7_XINPUT` is set, link `Xinput9_1_0` instead of `Xinput`. The SDK's `Xinput.lib` binds to
    `XINPUT1_4.dll`, which only exists on win8+. The emu only uses `XInputGetState`/`XInputSetState`, which
    `XInput9_1_0.dll` (shipped with win7) exports.
 
 `game_overlay_renderer_lib/game_overlay_renderer_lib.cpp`:
-6. x86 `VirtualFreeWrapper` exports itself with `#pragma comment(linker, "/EXPORT:" __FUNCTION__ "=" __FUNCDNAME__)`,
+7. x86 `VirtualFreeWrapper` exports itself with `#pragma comment(linker, "/EXPORT:" __FUNCTION__ "=" __FUNCDNAME__)`,
    which clang can't evaluate (those aren't preprocessor string literals in clang). Under `__clang__` the pragma
    spells out the name MSVC would produce: `/EXPORT:VirtualFreeWrapper=?VirtualFreeWrapper@@YGXPAX0000000000@Z`
    (verified by compiling the function with the x86 wrapper and checking `llvm-nm`).
