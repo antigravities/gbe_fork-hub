@@ -42,6 +42,25 @@ struct Answer {
 // false when it isn't one
 bool parse(const std::string &body, Answer &answer);
 
+// how far the hub is with installing a mod
+struct Install {
+    enum class State { none, working, installed, failed } state = State::none; // none = there is nothing to install
+    uint64 done{}, total{};
+    // the rest is for an installed one
+    std::string path{}, title{}, file_name{};
+    uint64 size{}, file_size{}, manifest{};
+    uint32 updated{};
+};
+
+bool parse(const std::string &body, Install &install);
+
+// steam's answer to a change, k_EResultFail when there is none
+EResult parse_result(const std::string &body);
+
+// what is "subscribe", "unsubscribe", "download", "install" or "favorite"
+std::string item_path(AppId_t app, PublishedFileId_t id, const char *what);
+std::string vote_path(PublishedFileId_t id);
+
 // steam's numbers and names for what the SDK has, negative / nullptr when there is none
 int query_type(EUGCQuery type);
 int64 matching_type(EUGCMatchingUGCType type);

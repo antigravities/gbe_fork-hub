@@ -12,6 +12,8 @@
  *            how many players have each achievement, and stats added up over all players
  *        relay_test workshop [text to search for]
  *            best rated items and the ones that match the text, our subscriptions, and the best item's details, vote and files
+ *        relay_test changes ITEM subscribe|unsubscribe|download|up|down|favorite|unfavorite ...
+ *            does these one after another ON THE REAL ACCOUNT. After subscribe and download it waits for the installed mod
  */
 #include <windows.h>
 #include <cstdio>
@@ -259,6 +261,94 @@ static void workshop(ISteamUGC *ugc, ISteamRemoteStorage *storage, ISteamUser *m
     say_file(storage, "nothing", 123);
 }
 
+static bool change_installed = false, change_downloaded = false;
+
+static void changes(ISteamUGC *ugc, AppId_t app, PublishedFileId_t item, int count, char **what)
+{
+    on_callback = [](const CallbackMsg_t &msg) {
+        switch (msg.m_iCallback) {
+        case ItemInstalled_t::k_iCallback: {
+            const auto data = (const ItemInstalled_t *)msg.m_pubParam;
+            SAY("  callback: installed %llu, app %u, manifest %llu\n", data->m_nPublishedFileId, data->m_unAppID, data->m_unManifestID);
+            change_installed = true;
+            break;
+        }
+        case DownloadItemResult_t::k_iCallback: {
+            const auto data = (const DownloadItemResult_t *)msg.m_pubParam;
+            SAY("  callback: downloaded %llu, result %d\n", data->m_nPublishedFileId, (int)data->m_eResult);
+            change_downloaded = true;
+            break;
+        }
+        case UserSubscribedItemsListChanged_t::k_iCallback: SAY("  callback: list of subscriptions changed\n"); break;
+        case RemoteStoragePublishedFileSubscribed_t::k_iCallback: SAY("  callback: subscribed\n"); break;
+        case RemoteStoragePublishedFileUnsubscribed_t::k_iCallback: SAY("  callback: unsubscribed\n"); break;
+        }
+    };
+    const auto say_state = [&] {
+        SAY("  state %u, %u subscribed\n", ugc->GetItemState(item), ugc->GetNumSubscribedItems());
+    };
+    say_state();
+    for (int i = 0; i < count; ++i) {
+        const std::string step = what[i];
+        bool answered = false;
+        int result = 0;
+        change_installed = change_downloaded = false;
+        if (step == "subscribe") {
+            RemoteStorageSubscribePublishedFileResult_t data{};
+            answered = wait(ugc->SubscribeItem(item), data);
+            result = data.m_eResult;
+        } else if (step == "unsubscribe") {
+            RemoteStorageUnsubscribePublishedFileResult_t data{};
+            answered = wait(ugc->UnsubscribeItem(item), data);
+            result = data.m_eResult;
+        } else if (step == "up" || step == "down") {
+            SetUserItemVoteResult_t data{};
+            answered = wait(ugc->SetUserItemVote(item, step == "up"), data);
+            result = data.m_eResult;
+            GetUserItemVoteResult_t vote{};
+            const bool voted = wait(ugc->GetUserItemVote(item), vote);
+            SAY("  vote now: answered %d, up %d, down %d\n", (int)voted, (int)vote.m_bVotedUp, (int)vote.m_bVotedDown);
+        } else if (step == "favorite" || step == "unfavorite") {
+            UserFavoriteItemsListChanged_t data{};
+            answered = wait(step == "favorite" ? ugc->AddItemToFavorites(app, item) : ugc->RemoveItemFromFavorites(app, item), data);
+            result = data.m_eResult;
+        } else if (step == "download") {
+            answered = ugc->DownloadItem(item, true);
+            result = answered;
+        } else continue;
+        SAY("%s: answered %d, result %d\n", step.c_str(), (int)answered, result);
+        if (answered && result == 1 && (step == "subscribe" || step == "download")) {
+            const auto start = GetTickCount();
+            uint32 last = ~0u;
+            while (!(step == "download" ? change_downloaded : change_installed) && GetTickCount() - start < 120000) {
+                pump();
+                const auto state = ugc->GetItemState(item);
+                if (state != last) {
+                    uint64 done = 0, total = 0;
+                    const bool known = ugc->GetItemDownloadInfo(item, &done, &total);
+                    SAY("  after %lu ms: state %u, progress %d %llu of %llu\n", GetTickCount() - start, state, (int)known, done, total);
+                    last = state;
+                }
+                Sleep(20);
+            }
+            char folder[MAX_PATH]{};
+            uint64 size = 0;
+            uint32 updated = 0;
+            const bool there = ugc->GetItemInstallInfo(item, &size, folder, sizeof(folder), &updated);
+            SAY("  install info after %lu ms: %d, %llu bytes, updated %u, '%s'\n", GetTickCount() - start, (int)there, size, updated, folder);
+            WIN32_FIND_DATAA file{};
+            const auto find = there ? FindFirstFileA((std::string(folder) + "\\*").c_str(), &file) : INVALID_HANDLE_VALUE;
+            if (find != INVALID_HANDLE_VALUE) {
+                do SAY("  file '%s' %lu bytes\n", file.cFileName, file.nFileSizeLow); while (FindNextFileA(find, &file));
+                FindClose(find);
+            }
+        }
+        const auto start = GetTickCount();
+        while (GetTickCount() - start < 1000) { pump(); Sleep(20); }
+        say_state();
+    }
+}
+
 static std::vector<std::pair<CSteamID, int>> level_updates{};
 
 static void profiles(ISteamFriends *friends, ISteamUser *me)
@@ -311,7 +401,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) SAY("argument '%s'\n", argv[i]);
     // some launchers put options of the game in front of ours
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop")) continue;
+        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop") && strcmp(argv[i], "changes")) continue;
         argv += i - 1;
         argc -= i - 1;
         break;
@@ -354,6 +444,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "workshop")) {
         workshop(client->GetISteamUGC(user, steam_pipe, STEAMUGC_INTERFACE_VERSION), client->GetISteamRemoteStorage(user, steam_pipe, STEAMREMOTESTORAGE_INTERFACE_VERSION),
             client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION), utils->GetAppID(), argc > 2 ? argv[2] : nullptr);
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 3 && !strcmp(argv[1], "changes")) {
+        changes(client->GetISteamUGC(user, steam_pipe, STEAMUGC_INTERFACE_VERSION), utils->GetAppID(), strtoull(argv[2], nullptr, 10), argc - 3, argv + 3);
         SAY("done\n");
         return 0;
     }

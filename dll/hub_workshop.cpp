@@ -201,6 +201,50 @@ void fill_details(const Item &item, RemoteStorageGetPublishedFileDetailsResult_t
     fill_common(item, details);
 }
 
+bool parse(const std::string &body, Install &install)
+{
+    try {
+        const auto json = nlohmann::json::parse(body);
+        const auto state = json.at("state").get<std::string>();
+        if (state == "installed") install.state = Install::State::installed;
+        else if (state == "working") install.state = Install::State::working;
+        else if (state == "failed") install.state = Install::State::failed;
+        else install.state = Install::State::none;
+        install.done = json.value("done", uint64{});
+        install.total = json.value("total", uint64{});
+        if (install.state != Install::State::installed) return true;
+        install.path = json.at("path").get<std::string>();
+        install.title = json.value("title", std::string{});
+        install.file_name = json.value("fileName", std::string{});
+        install.size = json.value("size", uint64{});
+        install.file_size = json.value("fileSize", uint64{});
+        install.updated = json.value("updated", uint32{});
+        install.manifest = std::stoull(json.value("manifest", std::string{"0"}));
+        return !install.path.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+EResult parse_result(const std::string &body)
+{
+    try {
+        return (EResult)nlohmann::json::parse(body).at("result").get<int>();
+    } catch (...) {
+        return k_EResultFail;
+    }
+}
+
+std::string item_path(AppId_t app, PublishedFileId_t id, const char *what)
+{
+    return "/api/apps/" + std::to_string(app) + "/workshop/" + std::to_string(id) + "/" + what;
+}
+
+std::string vote_path(PublishedFileId_t id)
+{
+    return "/api/workshop/" + std::to_string(id) + "/vote";
+}
+
 std::string query_path(AppId_t app)
 {
     return "/api/apps/" + std::to_string(app) + "/workshop/query";

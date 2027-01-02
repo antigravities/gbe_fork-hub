@@ -49,6 +49,8 @@ namespace feature {
     constexpr const char achievement_percentages[] = "achievement-percentages"; // how many players have each one
     constexpr const char global_stats[]      = "global-stats";    // stats added up over all players
     constexpr const char workshop[]          = "workshop";        // searching it, item details, and shared files by handle
+    constexpr const char workshop_votes[]    = "workshop-votes";  // voting and favorites
+    constexpr const char workshop_subscriptions[] = "workshop-subscriptions"; // and the hub installs the mods
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)

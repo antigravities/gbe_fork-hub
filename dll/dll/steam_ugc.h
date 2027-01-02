@@ -103,6 +103,33 @@ private:
     void query_installed_mods(struct UGC_query *request, SteamUGCQueryCompleted_t &data);
     SteamAPICall_t finish_details_request(SteamAPICall_t api, PublishedFileId_t id, const hub_workshop::Item *item, IUgcItfVersion ver);
 
+    // a mod the hub is installing
+    struct Hub_install {
+        bool requested{}; // the game called DownloadItem, so it waits for a DownloadItemResult_t
+        bool asking{};
+        int no_answers{};
+        uint64 done{}, total{};
+        std::chrono::steady_clock::time_point ask_next{};
+    };
+    class RunEveryRunCB *run_every_runcb{}; // nullptr for a game server, which has nothing to do with the account
+    std::map<PublishedFileId_t, Hub_install> hub_installs{};
+
+    bool hub_has(const char *feature) const;
+    // sends a change to the hub and calls done with steam's answer, with the lock held. no_hub is for a hub that can't do it.
+    void hub_change(const char *feature, const std::string &path, const nlohmann::json &body, std::function<void(EResult result)> done, std::function<void()> no_hub);
+    void subscription_changed(PublishedFileId_t id, bool subscribed);
+    void ask_about_install(PublishedFileId_t id);
+    void finish_install(PublishedFileId_t id, const hub_workshop::Install &install);
+    SteamAPICall_t set_favorite(PublishedFileId_t id, bool add);
+    template <typename T> SteamAPICall_t send_result(SteamAPICall_t api, T &data);
+    SteamAPICall_t subscribe_locally(SteamAPICall_t api, PublishedFileId_t id);
+    SteamAPICall_t unsubscribe_locally(SteamAPICall_t api, PublishedFileId_t id);
+    SteamAPICall_t vote_locally(SteamAPICall_t api, PublishedFileId_t id, bool up);
+    SteamAPICall_t set_favorite_locally(SteamAPICall_t api, PublishedFileId_t id, bool add);
+
+    static void steam_run_every_runcb(void *object);
+    void RunCallbacks();
+
     UGCQueryHandle_t new_ugc_query(
         EQueryType query_type,
         bool return_all_subscribed = false,
@@ -127,7 +154,7 @@ private:
 
 public:
     ~Steam_UGC();
-    Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *ugc_bridge, class Local_Storage *local_storage, class SteamCallResults *callback_results, class SteamCallBacks *callbacks);
+    Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *ugc_bridge, class Local_Storage *local_storage, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, class RunEveryRunCB *run_every_runcb = nullptr);
 
 
     // Query UGC associated with a user. Creator app id or consumer app id must be valid and be set to the current running app. unPage should start at 1.

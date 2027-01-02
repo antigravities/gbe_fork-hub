@@ -253,13 +253,15 @@ SteamAPICall_t Steam_UGC::internal_RequestUGCDetails( PublishedFileId_t nPublish
 }
 
 
-Steam_UGC::Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *ugc_bridge, class Local_Storage *local_storage, class SteamCallResults *callback_results, class SteamCallBacks *callbacks)
+Steam_UGC::Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *ugc_bridge, class Local_Storage *local_storage, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, class RunEveryRunCB *run_every_runcb)
 {
     this->settings = settings;
     this->ugc_bridge = ugc_bridge;
     this->local_storage = local_storage;
     this->callbacks = callbacks;
     this->callback_results = callback_results;
+    this->run_every_runcb = run_every_runcb;
+    if (run_every_runcb) run_every_runcb->add(&Steam_UGC::steam_run_every_runcb, this);
 
     read_ugc_favorites();
 }
@@ -267,8 +269,144 @@ Steam_UGC::Steam_UGC(class Settings *settings, class Ugc_Remote_Storage_Bridge *
 
 Steam_UGC::~Steam_UGC()
 {
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false;
+    }
+    if (run_every_runcb) run_every_runcb->remove(&Steam_UGC::steam_run_every_runcb, this);
+}
+
+
+// --- changes on the real account, and the mods the hub installs for it ---
+
+bool Steam_UGC::hub_has(const char *feature) const
+{
+    return run_every_runcb && classic_hub::known_support(feature) != classic_hub::Support::no;
+}
+
+void Steam_UGC::hub_change(const char *feature, const std::string &path, const nlohmann::json &body, std::function<void(EResult result)> done, std::function<void()> no_hub)
+{
+    auto alive = hub_alive;
+    classic_hub::request_async(feature, "POST", path, body.dump(), 25, [alive, done, no_hub](const classic_hub::Reply &reply) {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (!*alive) return;
+        if (reply.support == classic_hub::Support::no) no_hub();
+        else done(reply.ok() ? hub_workshop::parse_result(reply.body) : k_EResultFail);
+    });
+}
+
+template <typename T>
+SteamAPICall_t Steam_UGC::send_result(SteamAPICall_t api, T &data)
+{
+    if (api == k_uAPICallInvalid) api = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
+    else callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    return api;
+}
+
+void Steam_UGC::subscription_changed(PublishedFileId_t id, bool subscribed)
+{
+    const auto app = settings->get_local_game_id().AppID();
+    if (subscribed) {
+        ugc_bridge->add_subbed_mod(id);
+        RemoteStoragePublishedFileSubscribed_t data{};
+        data.m_nPublishedFileId = id;
+        data.m_nAppID = app;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    } else {
+        ugc_bridge->remove_subbed_mod(id);
+        RemoteStoragePublishedFileUnsubscribed_t data{};
+        data.m_nPublishedFileId = id;
+        data.m_nAppID = app;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    }
+    UserSubscribedItemsListChanged_t changed{};
+    changed.m_nAppID = app;
+    callbacks->addCBResult(changed.k_iCallback, &changed, sizeof(changed));
+}
+
+void Steam_UGC::ask_about_install(PublishedFileId_t id)
+{
+    hub_installs[id].asking = true;
+    auto alive = hub_alive;
+    classic_hub::request_async(classic_hub::feature::workshop_subscriptions, "GET", hub_workshop::item_path(settings->get_local_game_id().AppID(), id, "install"), "", 15, [this, alive, id](const classic_hub::Reply &reply) {
+        hub_workshop::Install install{};
+        const bool answered = reply.ok() && hub_workshop::parse(reply.body, install);
+
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (!*alive) return;
+        const auto it = hub_installs.find(id);
+        if (hub_installs.end() == it) return; // unsubscribed in the meantime
+
+        auto &ours = it->second;
+        ours.asking = false;
+        ours.ask_next = std::chrono::steady_clock::now() + std::chrono::milliseconds(answered ? 500 : 2000);
+        if (answered) {
+            ours.no_answers = 0;
+            ours.done = install.done;
+            ours.total = install.total;
+            if (install.state != hub_workshop::Install::State::working) finish_install(id, install);
+        } else if (++ours.no_answers >= 10) {
+            install = {};
+            install.state = hub_workshop::Install::State::failed;
+            finish_install(id, install);
+        }
+    });
+}
+
+void Steam_UGC::finish_install(PublishedFileId_t id, const hub_workshop::Install &install)
+{
+    const bool requested = hub_installs[id].requested;
+    hub_installs.erase(id);
+    const bool installed = install.state == hub_workshop::Install::State::installed;
+    PRINT_DEBUG("%llu: installed %i '%s'", id, (int)installed, install.path.c_str());
+
+    const auto app = settings->get_local_game_id().AppID();
+    if (installed) {
+        Mod_entry mod{};
+        mod.id = id;
+        mod.title = install.title;
+        mod.path = install.path;
+        mod.fileType = k_EWorkshopFileTypeCommunity;
+        mod.acceptedForUse = true;
+        mod.timeUpdated = mod.timeAddedToUserList = install.updated;
+        mod.primaryFileName = install.file_name;
+        mod.primaryFileSize = (int32)std::min<uint64>(install.file_size, INT32_MAX);
+        mod.total_files_sizes = install.size;
+        mod.workshopItemURL = "https://steamcommunity.com/sharedfiles/filedetails/?id=" + std::to_string(id);
+        settings->addMod(id, mod.title, mod.path);
+        settings->addModDetails(id, mod);
+    }
+    if (requested) {
+        DownloadItemResult_t data{};
+        data.m_unAppID = app;
+        data.m_nPublishedFileId = id;
+        data.m_eResult = installed ? k_EResultOK : k_EResultFail;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    }
+    if (installed) {
+        ItemInstalled_t data{};
+        data.m_unAppID = app;
+        data.m_nPublishedFileId = id;
+        data.m_hLegacyContent = k_UGCHandleInvalid;
+        data.m_unManifestID = install.manifest;
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+    }
+}
+
+void Steam_UGC::steam_run_every_runcb(void *object)
+{
+    reinterpret_cast<Steam_UGC *>(object)->RunCallbacks();
+}
+
+void Steam_UGC::RunCallbacks()
+{
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    *hub_alive = false;
+    if (hub_installs.empty()) return;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto &[id, install] : hub_installs) {
+        if (!install.asking && now >= install.ask_next) ask_about_install(id);
+    }
 }
 
 
@@ -468,7 +606,8 @@ void Steam_UGC::query_installed_mods(UGC_query *request, SteamUGCQueryCompleted_
     data.m_eResult = k_EResultOK;
     data.m_bCachedData = false;
 
-    std::set<PublishedFileId_t> all_subscribed = std::set<PublishedFileId_t>(ugc_bridge->subbed_mods_itr_begin(), ugc_bridge->subbed_mods_itr_end());
+    std::set<PublishedFileId_t> all_subscribed{};
+    std::copy_if(ugc_bridge->subbed_mods_itr_begin(), ugc_bridge->subbed_mods_itr_end(), std::inserter(all_subscribed, all_subscribed.end()), [this](PublishedFileId_t id) { return settings->isModInstalled(id); });
 
     if (request->query_type == eUserUGCRequest) {
         if (request->return_all_subscribed) {
@@ -527,7 +666,7 @@ void Steam_UGC::query_installed_mods(UGC_query *request, SteamUGCQueryCompleted_
     else if (request->query_type == eUGCDetailsRequest) {
         if (request->return_only.size()) {
             for (auto & s : request->return_only) {
-                if (ugc_bridge->has_subbed_mod(s)) {
+                if (all_subscribed.count(s)) {
                     request->results.insert(s);
                 }
             }
@@ -1439,26 +1578,42 @@ EItemUpdateStatus Steam_UGC::GetItemUpdateProgress( UGCUpdateHandle_t handle, ui
 STEAM_CALL_RESULT( SetUserItemVoteResult_t )
 SteamAPICall_t Steam_UGC::SetUserItemVote( PublishedFileId_t nPublishedFileID, bool bVoteUp )
 {
-    PRINT_DEBUG_ENTRY();
+    PRINT_DEBUG("%llu %i", nPublishedFileID, (int)bVoteUp);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    if (!settings->isModInstalled(nPublishedFileID)) return k_uAPICallInvalid; // TODO is this correct
-    
-    auto mod  = settings->getMod(nPublishedFileID);
-    if (bVoteUp) {
-        ++mod.votesUp;
-    } else {
-        ++mod.votesDown;
-    }
-    settings->addModDetails(nPublishedFileID, mod);
-    
-    SetUserItemVoteResult_t data{};
-    data.m_eResult = EResult::k_EResultOK;
-    data.m_nPublishedFileId = nPublishedFileID;
-    data.m_bVoteUp = bVoteUp;
+    if (nPublishedFileID == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
+    if (!hub_has(classic_hub::feature::workshop_votes)) return vote_locally(k_uAPICallInvalid, nPublishedFileID, bVoteUp);
 
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
+    const auto api = callback_results->reserveCallResult();
+    hub_change(classic_hub::feature::workshop_votes, hub_workshop::vote_path(nPublishedFileID), { {"up", bVoteUp} }, [this, api, nPublishedFileID, bVoteUp](EResult result) {
+        SetUserItemVoteResult_t data{};
+        data.m_eResult = result;
+        data.m_nPublishedFileId = nPublishedFileID;
+        data.m_bVoteUp = bVoteUp;
+        send_result(api, data);
+    }, [this, api, nPublishedFileID, bVoteUp] { vote_locally(api, nPublishedFileID, bVoteUp); });
+    return api;
+}
+
+SteamAPICall_t Steam_UGC::vote_locally(SteamAPICall_t api, PublishedFileId_t id, bool up)
+{
+    const bool installed = settings->isModInstalled(id);
+    if (!installed && api == k_uAPICallInvalid) return k_uAPICallInvalid; // TODO is this correct
+
+    if (installed) {
+        auto mod = settings->getMod(id);
+        if (up) {
+            ++mod.votesUp;
+        } else {
+            ++mod.votesDown;
+        }
+        settings->addModDetails(id, mod);
+    }
+
+    SetUserItemVoteResult_t data{};
+    data.m_eResult = installed ? k_EResultOK : k_EResultFail;
+    data.m_nPublishedFileId = id;
+    data.m_bVoteUp = up;
+    return send_result(api, data);
 }
 
 
@@ -1511,51 +1666,49 @@ SteamAPICall_t Steam_UGC::AddItemToFavorites( AppId_t nAppId, PublishedFileId_t 
     PRINT_DEBUG("%u %llu", nAppId, nPublishedFileID);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (nAppId == k_uAppIdInvalid || nAppId != settings->get_local_game_id().AppID()) return k_uAPICallInvalid; // TODO is this correct
-    if (nPublishedFileID == k_PublishedFileIdInvalid || !settings->isModInstalled(nPublishedFileID)) return k_uAPICallInvalid; // TODO is this correct
-
-    UserFavoriteItemsListChanged_t data{};
-    data.m_nPublishedFileId = nPublishedFileID;
-    data.m_bWasAddRequest = true;
-
-    auto add = favorites.insert(nPublishedFileID);
-    if (add.second) { // if new insertion
-        PRINT_DEBUG(" adding new item to favorites");
-        bool ok = write_ugc_favorites();
-        data.m_eResult = ok ? EResult::k_EResultOK : EResult::k_EResultFail;
-    } else { // nPublishedFileID already exists
-        data.m_eResult = EResult::k_EResultOK;
-    }
-    
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
+    return set_favorite(nPublishedFileID, true);
 }
 
 
 STEAM_CALL_RESULT( UserFavoriteItemsListChanged_t )
 SteamAPICall_t Steam_UGC::RemoveItemFromFavorites( AppId_t nAppId, PublishedFileId_t nPublishedFileID )
 {
-    PRINT_DEBUG_ENTRY();
+    PRINT_DEBUG("%u %llu", nAppId, nPublishedFileID);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (nAppId == k_uAppIdInvalid || nAppId != settings->get_local_game_id().AppID()) return k_uAPICallInvalid; // TODO is this correct
-    if (nPublishedFileID == k_PublishedFileIdInvalid || !settings->isModInstalled(nPublishedFileID)) return k_uAPICallInvalid; // TODO is this correct
+    return set_favorite(nPublishedFileID, false);
+}
+
+SteamAPICall_t Steam_UGC::set_favorite(PublishedFileId_t id, bool add)
+{
+    if (id == k_PublishedFileIdInvalid) return k_uAPICallInvalid; // TODO is this correct
+    if (!hub_has(classic_hub::feature::workshop_votes)) return set_favorite_locally(k_uAPICallInvalid, id, add);
+
+    const auto api = callback_results->reserveCallResult();
+    hub_change(classic_hub::feature::workshop_votes, hub_workshop::item_path(settings->get_local_game_id().AppID(), id, "favorite"), { {"add", add} }, [this, api, id, add](EResult result) {
+        UserFavoriteItemsListChanged_t data{};
+        data.m_nPublishedFileId = id;
+        data.m_eResult = result;
+        data.m_bWasAddRequest = add;
+        send_result(api, data);
+    }, [this, api, id, add] { set_favorite_locally(api, id, add); });
+    return api;
+}
+
+SteamAPICall_t Steam_UGC::set_favorite_locally(SteamAPICall_t api, PublishedFileId_t id, bool add)
+{
+    const bool installed = settings->isModInstalled(id);
+    if (!installed && api == k_uAPICallInvalid) return k_uAPICallInvalid; // TODO is this correct
 
     UserFavoriteItemsListChanged_t data{};
-    data.m_nPublishedFileId = nPublishedFileID;
-    data.m_bWasAddRequest = false;
-
-    auto removed = favorites.erase(nPublishedFileID);
-    if (removed) {
-        PRINT_DEBUG(" removing item from favorites");
-        bool ok = write_ugc_favorites();
-        data.m_eResult = ok ? EResult::k_EResultOK : EResult::k_EResultFail;
-    } else { // nPublishedFileID didn't exist
-        data.m_eResult = EResult::k_EResultOK;
+    data.m_nPublishedFileId = id;
+    data.m_bWasAddRequest = add;
+    data.m_eResult = installed ? k_EResultOK : k_EResultFail;
+    if (installed) {
+        const bool changed = add ? favorites.insert(id).second : favorites.erase(id) > 0;
+        if (changed && !write_ugc_favorites()) data.m_eResult = k_EResultFail;
     }
-    
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
+    return send_result(api, data);
 }
 
 
@@ -1564,41 +1717,68 @@ SteamAPICall_t Steam_UGC::SubscribeItem( PublishedFileId_t nPublishedFileID )
 {
     PRINT_DEBUG("%llu", nPublishedFileID);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (nPublishedFileID == k_PublishedFileIdInvalid || !hub_has(classic_hub::feature::workshop_subscriptions)) return subscribe_locally(k_uAPICallInvalid, nPublishedFileID);
 
+    const auto api = callback_results->reserveCallResult();
+    hub_change(classic_hub::feature::workshop_subscriptions, hub_workshop::item_path(settings->get_local_game_id().AppID(), nPublishedFileID, "subscribe"), nlohmann::json::object(), [this, api, nPublishedFileID](EResult result) {
+        RemoteStorageSubscribePublishedFileResult_t data{};
+        data.m_eResult = result;
+        data.m_nPublishedFileId = nPublishedFileID;
+        send_result(api, data);
+        if (result != k_EResultOK) return;
+        hub_installs[nPublishedFileID]; // the hub has started with it
+        subscription_changed(nPublishedFileID, true);
+    }, [this, api, nPublishedFileID] { subscribe_locally(api, nPublishedFileID); });
+    return api;
+}
+ // subscribe to this item, will be installed ASAP
+
+SteamAPICall_t Steam_UGC::subscribe_locally(SteamAPICall_t api, PublishedFileId_t id)
+{
     RemoteStorageSubscribePublishedFileResult_t data{};
-    data.m_nPublishedFileId = nPublishedFileID;
-    if (settings->isModInstalled(nPublishedFileID)) {
+    data.m_nPublishedFileId = id;
+    if (settings->isModInstalled(id)) {
         data.m_eResult = k_EResultOK;
-        ugc_bridge->add_subbed_mod(nPublishedFileID);
+        ugc_bridge->add_subbed_mod(id);
     } else {
         data.m_eResult = k_EResultFail;
     }
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
+    return send_result(api, data);
 }
- // subscribe to this item, will be installed ASAP
 
 STEAM_CALL_RESULT( RemoteStorageUnsubscribePublishedFileResult_t )
 SteamAPICall_t Steam_UGC::UnsubscribeItem( PublishedFileId_t nPublishedFileID )
 {
     PRINT_DEBUG("%llu", nPublishedFileID);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (nPublishedFileID == k_PublishedFileIdInvalid || !hub_has(classic_hub::feature::workshop_subscriptions)) return unsubscribe_locally(k_uAPICallInvalid, nPublishedFileID);
 
+    const auto api = callback_results->reserveCallResult();
+    hub_change(classic_hub::feature::workshop_subscriptions, hub_workshop::item_path(settings->get_local_game_id().AppID(), nPublishedFileID, "unsubscribe"), nlohmann::json::object(), [this, api, nPublishedFileID](EResult result) {
+        RemoteStorageUnsubscribePublishedFileResult_t data{};
+        data.m_eResult = result;
+        data.m_nPublishedFileId = nPublishedFileID;
+        send_result(api, data);
+        if (result != k_EResultOK) return;
+        hub_installs.erase(nPublishedFileID);
+        subscription_changed(nPublishedFileID, false);
+    }, [this, api, nPublishedFileID] { unsubscribe_locally(api, nPublishedFileID); });
+    return api;
+}
+ // unsubscribe from this item, will be uninstalled after game quits
+
+SteamAPICall_t Steam_UGC::unsubscribe_locally(SteamAPICall_t api, PublishedFileId_t id)
+{
     RemoteStorageUnsubscribePublishedFileResult_t data{};
-    data.m_nPublishedFileId = nPublishedFileID;
-    if (!ugc_bridge->has_subbed_mod(nPublishedFileID)) {
+    data.m_nPublishedFileId = id;
+    if (!ugc_bridge->has_subbed_mod(id)) {
         data.m_eResult = k_EResultFail; //TODO: check if this is accurate
     } else {
         data.m_eResult = k_EResultOK;
-        ugc_bridge->remove_subbed_mod(nPublishedFileID);
+        ugc_bridge->remove_subbed_mod(id);
     }
-
-    auto ret = callback_results->addCallResult(data.k_iCallback, &data, sizeof(data));
-    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
-    return ret;
+    return send_result(api, data);
 }
- // unsubscribe from this item, will be uninstalled after game quits
 
 uint32 Steam_UGC::GetNumSubscribedItems( bool bIncludeLocallyDisabled )
 {
@@ -1655,8 +1835,14 @@ uint32 Steam_UGC::GetItemState( PublishedFileId_t nPublishedFileID )
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
     if (!settings->isModInstalled(nPublishedFileID)) {
-        PRINT_DEBUG("  mod isn't found");
-        return k_EItemStateNone;
+        uint32 state = k_EItemStateNone;
+        if (ugc_bridge->has_subbed_mod(nPublishedFileID)) state |= k_EItemStateSubscribed;
+        const auto install = hub_installs.find(nPublishedFileID);
+        if (hub_installs.end() != install) {
+            state |= k_EItemStateNeedsUpdate | (install->second.total ? k_EItemStateDownloading : k_EItemStateDownloadPending);
+        }
+        PRINT_DEBUG("  mod isn't installed, state %u", state);
+        return state;
     }
 
     if (ugc_bridge->has_subbed_mod(nPublishedFileID)) {
@@ -1672,6 +1858,7 @@ uint32 Steam_UGC::GetItemState( PublishedFileId_t nPublishedFileID )
 
 
     PRINT_DEBUG("  mod is not subscribed");
+    if (hub_has(classic_hub::feature::workshop_subscriptions)) return k_EItemStateInstalled; // it stays until the game is closed
     return k_EItemStateDisabledLocally;
 }
 
@@ -1711,6 +1898,12 @@ bool Steam_UGC::GetItemDownloadInfo( PublishedFileId_t nPublishedFileID, uint64 
 {
     PRINT_DEBUG("%llu", nPublishedFileID);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    const auto install = hub_installs.find(nPublishedFileID);
+    if (hub_installs.end() != install) {
+        if (punBytesDownloaded) *punBytesDownloaded = install->second.done;
+        if (punBytesTotal) *punBytesTotal = install->second.total;
+        return true;
+    }
     if (!settings->isModInstalled(nPublishedFileID)) return false;
 
     auto mod = settings->getMod(nPublishedFileID);
@@ -1731,8 +1924,9 @@ bool Steam_UGC::GetItemUpdateInfo( PublishedFileId_t nPublishedFileID, bool *pbN
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     bool res = GetItemDownloadInfo(nPublishedFileID, punBytesDownloaded, punBytesTotal);
     if (res) {
-        if (pbNeedsUpdate) *pbNeedsUpdate = false;
-        if (pbIsDownloading) *pbIsDownloading = false;
+        const bool installing = hub_installs.count(nPublishedFileID) > 0;
+        if (pbNeedsUpdate) *pbNeedsUpdate = installing;
+        if (pbIsDownloading) *pbIsDownloading = installing;
     }
     return res;
 }
@@ -1752,6 +1946,25 @@ bool Steam_UGC::DownloadItem( PublishedFileId_t nPublishedFileID, bool bHighPrio
     PRINT_DEBUG("%llu %i // TODO", nPublishedFileID, (int)bHighPriority);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     
+    if (nPublishedFileID != k_PublishedFileIdInvalid && !settings->isModInstalled(nPublishedFileID) && hub_has(classic_hub::feature::workshop_subscriptions)) {
+        const auto install = hub_installs.find(nPublishedFileID);
+        if (hub_installs.end() != install) {
+            install->second.requested = true;
+            return true;
+        }
+        hub_installs[nPublishedFileID].requested = true;
+        hub_installs[nPublishedFileID].asking = true; // not before the hub knows about it
+        const auto failed = [this, nPublishedFileID] {
+            if (hub_installs.count(nPublishedFileID)) finish_install(nPublishedFileID, {});
+        };
+        hub_change(classic_hub::feature::workshop_subscriptions, hub_workshop::item_path(settings->get_local_game_id().AppID(), nPublishedFileID, "download"), nlohmann::json::object(), [this, nPublishedFileID, failed](EResult result) {
+            if (result != k_EResultOK) return failed();
+            const auto install = hub_installs.find(nPublishedFileID);
+            if (hub_installs.end() != install) install->second.asking = false;
+        }, failed);
+        return true;
+    }
+
     if (!settings->isModInstalled(nPublishedFileID)) {
         DownloadItemResult_t data_fail{};
         data_fail.m_eResult = EResult::k_EResultFail;

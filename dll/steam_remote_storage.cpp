@@ -18,6 +18,12 @@
 #include "dll/steam_remote_storage.h"
 #include "dll/hub_workshop.h"
 #include "dll/classic_hub.h"
+#include "dll/dll.h"
+
+static bool hub_has(const char *feature)
+{
+    return classic_hub::known_support(feature) != classic_hub::Support::no;
+}
 
 static bool hub_has_workshop()
 {
@@ -1075,6 +1081,8 @@ SteamAPICall_t Steam_Remote_Storage::SubscribePublishedFile( PublishedFileId_t u
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (unPublishedFileId == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
 
+    if (hub_has(classic_hub::feature::workshop_subscriptions)) return get_steam_client()->steam_ugc->SubscribeItem(unPublishedFileId);
+
     // TODO is this implementation correct?
     RemoteStorageSubscribePublishedFileResult_t data{};
     data.m_nPublishedFileId = unPublishedFileId;
@@ -1131,6 +1139,8 @@ SteamAPICall_t Steam_Remote_Storage::UnsubscribePublishedFile( PublishedFileId_t
     PRINT_DEBUG("TODO %llu", unPublishedFileId);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (unPublishedFileId == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
+
+    if (hub_has(classic_hub::feature::workshop_subscriptions)) return get_steam_client()->steam_ugc->UnsubscribeItem(unPublishedFileId);
 
     // TODO is this implementation correct?
     RemoteStorageUnsubscribePublishedFileResult_t data{};
@@ -1192,6 +1202,21 @@ SteamAPICall_t Steam_Remote_Storage::UpdateUserPublishedItemVote( PublishedFileI
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (unPublishedFileId == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
 
+    if (hub_has(classic_hub::feature::workshop_votes)) {
+        const auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::workshop_votes, "POST", hub_workshop::vote_path(unPublishedFileId), nlohmann::json{ {"up", bVoteUp} }.dump(), 25, [this, alive, api, unPublishedFileId](const classic_hub::Reply &reply) {
+            RemoteStorageUpdateUserPublishedItemVoteResult_t data{};
+            data.m_nPublishedFileId = unPublishedFileId;
+            data.m_eResult = reply.ok() ? hub_workshop::parse_result(reply.body) : k_EResultFail;
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
+
     RemoteStorageUpdateUserPublishedItemVoteResult_t data{};
     data.m_nPublishedFileId = unPublishedFileId;
     if (settings->isModInstalled(unPublishedFileId)) {
@@ -1220,6 +1245,28 @@ SteamAPICall_t Steam_Remote_Storage::GetUserPublishedItemVoteDetails( PublishedF
     // TODO is this implementation correct?
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
     if (unPublishedFileId == k_PublishedFileIdInvalid) return k_uAPICallInvalid;
+
+    if (hub_has_workshop()) {
+        const auto api = callback_results->reserveCallResult();
+        auto alive = hub_alive;
+        classic_hub::request_async(classic_hub::feature::workshop, "GET", hub_workshop::vote_path(unPublishedFileId), "", 25, [this, alive, api, unPublishedFileId](const classic_hub::Reply &reply) {
+            RemoteStorageUserVoteDetails_t data{}; // the SDK's comment about this struct names this function
+            data.m_nPublishedFileId = unPublishedFileId;
+            data.m_eResult = k_EResultFail;
+            if (reply.ok()) {
+                try {
+                    const auto json = nlohmann::json::parse(reply.body);
+                    data.m_eVote = json.at("up").get<bool>() ? k_EWorkshopVoteFor : json.at("down").get<bool>() ? k_EWorkshopVoteAgainst : k_EWorkshopVoteUnvoted;
+                    data.m_eResult = k_EResultOK;
+                } catch (...) {}
+            }
+            std::lock_guard<std::recursive_mutex> lock(global_mutex);
+            if (!*alive) return;
+            callback_results->addCallResult(api, data.k_iCallback, &data, sizeof(data));
+            callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        });
+        return api;
+    }
 
     RemoteStorageGetPublishedItemVoteDetailsResult_t data{};
     data.m_unPublishedFileId = unPublishedFileId;
