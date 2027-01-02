@@ -15,6 +15,8 @@
  *        relay_test changes ITEM subscribe|unsubscribe|download|up|down|favorite|unfavorite ...
  *            does these one after another ON THE REAL ACCOUNT. After subscribe and download it waits for the installed mod
  *        relay_test prices
+ *        relay_test keyboard [text that is already there]
+ *            a text prompt, one to cancel, one that closes by itself, then the keyboard
  */
 #include <windows.h>
 #include <cstdio>
@@ -371,6 +373,48 @@ static void prices(ISteamInventory *inventory)
     SAY("  nothing: %d\n", (int)inventory->GetItemPrice(1, &one, &one));
 }
 
+static int keyboard_closed = 0;
+
+static void keyboard(const char *text)
+{
+    on_callback = [](const CallbackMsg_t &msg) {
+        if (msg.m_iCallback == FloatingGamepadTextInputDismissed_t::k_iCallback) {
+            SAY("  callback: keyboard closed\n");
+            ++keyboard_closed;
+        }
+        if (msg.m_iCallback != GamepadTextInputDismissed_t::k_iCallback) return;
+        const auto data = (const GamepadTextInputDismissed_t *)msg.m_pubParam;
+        SAY("  callback: submitted %d, %u bytes, app %u\n", (int)data->m_bSubmitted, data->m_unSubmittedText, data->m_unAppID);
+        ++keyboard_closed;
+        const auto length = utils->GetEnteredGamepadTextLength();
+        std::vector<char> got(length);
+        const bool ok = utils->GetEnteredGamepadTextInput(got.data(), length);
+        SAY("  text: %d, %u bytes, '%s'\n", (int)ok, length, ok ? got.data() : "");
+    };
+    const auto wait_closed = [](DWORD timeout_ms) {
+        const auto start = GetTickCount();
+        while (!keyboard_closed && GetTickCount() - start < timeout_ms) { pump(); Sleep(20); }
+        SAY("  closed %d after %lu ms\n", keyboard_closed, GetTickCount() - start);
+        keyboard_closed = 0;
+        const auto pause = GetTickCount();
+        while (GetTickCount() - pause < 1500) { pump(); Sleep(20); }
+    };
+    auto start = GetTickCount();
+    while (GetTickCount() - start < 2000) { pump(); Sleep(20); } // the hub is asked what it can do first
+    SAY("big picture: %d\n", (int)utils->IsSteamInBigPictureMode());
+    SAY("text: %d\n", (int)utils->ShowGamepadTextInput(k_EGamepadTextInputModeNormal, k_EGamepadTextInputLineModeSingleLine, "Type something, then OK", 20, text));
+    wait_closed(90000);
+    SAY("text that is cancelled: %d\n", (int)utils->ShowGamepadTextInput(k_EGamepadTextInputModeNormal, k_EGamepadTextInputLineModeMultipleLines, "Press cancel", 0, ""));
+    wait_closed(60000);
+    SAY("text that the game closes: %d\n", (int)utils->ShowGamepadTextInput(k_EGamepadTextInputModePassword, k_EGamepadTextInputLineModeSingleLine, "This closes by itself", 10, "secret"));
+    start = GetTickCount();
+    while (GetTickCount() - start < 4000) { pump(); Sleep(20); }
+    utils->DismissGamepadTextInput();
+    wait_closed(5000);
+    SAY("keyboard: %d\n", (int)utils->ShowFloatingGamepadTextInput(k_EFloatingGamepadTextInputModeModeSingleLine, 0, 0, 100, 50));
+    wait_closed(60000);
+}
+
 static std::vector<std::pair<CSteamID, int>> level_updates{};
 
 static void profiles(ISteamFriends *friends, ISteamUser *me)
@@ -423,7 +467,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; ++i) SAY("argument '%s'\n", argv[i]);
     // some launchers put options of the game in front of ours
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop") && strcmp(argv[i], "changes") && strcmp(argv[i], "prices")) continue;
+        if (strcmp(argv[i], "presence") && strcmp(argv[i], "profiles") && strcmp(argv[i], "global") && strcmp(argv[i], "workshop") && strcmp(argv[i], "changes") && strcmp(argv[i], "prices") && strcmp(argv[i], "keyboard")) continue;
         argv += i - 1;
         argc -= i - 1;
         break;
@@ -466,6 +510,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "workshop")) {
         workshop(client->GetISteamUGC(user, steam_pipe, STEAMUGC_INTERFACE_VERSION), client->GetISteamRemoteStorage(user, steam_pipe, STEAMREMOTESTORAGE_INTERFACE_VERSION),
             client->GetISteamUser(user, steam_pipe, STEAMUSER_INTERFACE_VERSION), utils->GetAppID(), argc > 2 ? argv[2] : nullptr);
+        SAY("done\n");
+        return 0;
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "keyboard")) {
+        keyboard(argc > 2 ? argv[2] : "H\xC3\xA4schen");
         SAY("done\n");
         return 0;
     }

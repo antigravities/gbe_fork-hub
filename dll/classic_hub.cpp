@@ -225,6 +225,12 @@ bool active()
     return !hub_url().empty() && !hub_key().empty();
 }
 
+bool big_picture()
+{
+    static const bool wanted = active() && env("GBE_CLASSIC_HUB_BIG_PICTURE") == "1";
+    return wanted;
+}
+
 std::string persona_name()
 {
     return active() ? env("GBE_CLASSIC_PERSONA_NAME") : std::string();

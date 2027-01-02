@@ -42,9 +42,31 @@ private:
     class SteamCallResults *callback_results{};
     class SteamCallBacks *callbacks{};
     Steam_Overlay* overlay{};
+    class RunEveryRunCB *run_every_runcb{}; // nullptr for a game server
+
+    // the text prompt or keyboard that the hub shows for us
+    struct Hub_keyboard {
+        bool open{};
+        bool floating{};
+        uint64 request{}; // the hub's number for it, once it's known
+        bool asking{};
+        std::chrono::steady_clock::time_point ask_next{};
+    } hub_keyboard{};
+    uint64 hub_keyboard_count{}; // replies for an older one are ignored
+    std::optional<std::string> entered_text{}; // empty when the last prompt was cancelled
+    std::shared_ptr<bool> hub_alive = std::make_shared<bool>(true); // hub replies check this before touching us
+
+    bool open_keyboard(bool floating, const nlohmann::json &body);
+    void ask_about_keyboard();
+    void close_keyboard(bool submitted, const std::string &text);
+    bool dismiss_keyboard(bool floating);
+
+    static void steam_run_every_runcb(void *object);
+    void RunCallbacks();
 
 public:
-    Steam_Utils(Settings *settings, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, Steam_Overlay *overlay);
+    Steam_Utils(Settings *settings, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, Steam_Overlay *overlay, class RunEveryRunCB *run_every_runcb = nullptr);
+    ~Steam_Utils();
 
     // return the number of seconds since the user
     uint32 GetSecondsSinceAppActive();

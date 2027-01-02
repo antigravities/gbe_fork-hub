@@ -27,6 +27,9 @@ std::string persona_name();
 uint64_t persona_steamid();
 std::string persona_avatar_path(); // local image file (jpg) the launcher downloaded from the hub
 
+// true when the launcher wants games to think that steam is in big picture mode: some only ask for steam's keyboard then
+bool big_picture();
+
 // --- what the hub can do ---
 //
 // There is more than one hub (classic-steam-hub, the server inside GameNative) and they don't all have everything, so
@@ -51,6 +54,7 @@ namespace feature {
     constexpr const char workshop[]          = "workshop";        // searching it, item details, and shared files by handle
     constexpr const char workshop_votes[]    = "workshop-votes";  // voting and favorites
     constexpr const char workshop_subscriptions[] = "workshop-subscriptions"; // and the hub installs the mods
+    constexpr const char keyboard[]          = "keyboard";        // it can ask the player for a text, or open a keyboard
 }
 
 enum class Support { unknown, no, yes }; // unknown = the hub couldn't be asked (yet)

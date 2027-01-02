@@ -17,15 +17,122 @@
 
 #include "dll/dll.h"
 #include "dll/steam_utils.h"
+#include "dll/classic_hub.h"
 
 
-Steam_Utils::Steam_Utils(Settings *settings, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, Steam_Overlay *overlay):
+Steam_Utils::Steam_Utils(Settings *settings, class SteamCallResults *callback_results, class SteamCallBacks *callbacks, Steam_Overlay *overlay, class RunEveryRunCB *run_every_runcb):
     settings(settings),
     callback_results(callback_results),
     callbacks(callbacks),
-    overlay(overlay)
+    overlay(overlay),
+    run_every_runcb(run_every_runcb)
 {
+    if (!run_every_runcb) return;
+    run_every_runcb->add(&Steam_Utils::steam_run_every_runcb, this);
+    classic_hub::prefetch_support();
+}
 
+Steam_Utils::~Steam_Utils()
+{
+    {
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        *hub_alive = false;
+    }
+    if (run_every_runcb) run_every_runcb->remove(&Steam_Utils::steam_run_every_runcb, this);
+}
+
+
+// --- text prompts and keyboards that the hub shows ---
+
+bool Steam_Utils::open_keyboard(bool floating, const nlohmann::json &body)
+{
+    // the game wants to know right away whether there is a keyboard
+    if (!run_every_runcb || classic_hub::known_support(classic_hub::feature::keyboard) != classic_hub::Support::yes) return false;
+
+    hub_keyboard = {};
+    hub_keyboard.open = true;
+    hub_keyboard.floating = floating;
+    hub_keyboard.asking = true;
+    const auto count = ++hub_keyboard_count;
+    auto alive = hub_alive;
+    // games can pass anything as the text, and broken utf-8 would throw
+    const auto text = body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    classic_hub::request_async(classic_hub::feature::keyboard, "POST", "/api/keyboard", text, 15, [this, alive, count](const classic_hub::Reply &reply) {
+        uint64 request = 0;
+        if (reply.ok()) {
+            try { request = nlohmann::json::parse(reply.body).at("id").get<uint64>(); } catch (...) {}
+        }
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (!*alive) return;
+        if (count != hub_keyboard_count || !hub_keyboard.open) { // the game closed it before the hub answered
+            if (request) classic_hub::request_async(classic_hub::feature::keyboard, "POST", "/api/keyboard/" + std::to_string(request) + "/dismiss", "{}", 15, [](const classic_hub::Reply &) {});
+            return;
+        }
+        if (!request) return close_keyboard(false, "");
+        hub_keyboard.request = request;
+        hub_keyboard.asking = false;
+    });
+    return true;
+}
+
+void Steam_Utils::ask_about_keyboard()
+{
+    hub_keyboard.asking = true;
+    const auto count = hub_keyboard_count;
+    auto alive = hub_alive;
+    classic_hub::request_async(classic_hub::feature::keyboard, "GET", "/api/keyboard/" + std::to_string(hub_keyboard.request), "", 15, [this, alive, count](const classic_hub::Reply &reply) {
+        std::string state{}, text{};
+        if (reply.ok()) {
+            try {
+                const auto json = nlohmann::json::parse(reply.body);
+                state = json.at("state").get<std::string>();
+                text = json.value("text", std::string{});
+            } catch (...) {}
+        }
+        std::lock_guard<std::recursive_mutex> lock(global_mutex);
+        if (!*alive || count != hub_keyboard_count || !hub_keyboard.open) return;
+        hub_keyboard.asking = false;
+        hub_keyboard.ask_next = std::chrono::steady_clock::now() + std::chrono::milliseconds(reply.ok() ? 200 : 1000);
+        if (state == "submitted") close_keyboard(true, text);
+        else if (state == "closed" || reply.status == 404) close_keyboard(false, "");
+    });
+}
+
+void Steam_Utils::close_keyboard(bool submitted, const std::string &text)
+{
+    const bool floating = hub_keyboard.floating;
+    hub_keyboard = {};
+    if (floating) {
+        FloatingGamepadTextInputDismissed_t data{};
+        callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+        return;
+    }
+    if (submitted) entered_text = text;
+    else entered_text.reset();
+    GamepadTextInputDismissed_t data{};
+    data.m_bSubmitted = submitted;
+    data.m_unSubmittedText = GetEnteredGamepadTextLength();
+    data.m_unAppID = settings->get_local_game_id().AppID();
+    callbacks->addCBResult(data.k_iCallback, &data, sizeof(data));
+}
+
+bool Steam_Utils::dismiss_keyboard(bool floating)
+{
+    if (!hub_keyboard.open || hub_keyboard.floating != floating) return true;
+    if (hub_keyboard.request) classic_hub::request_async(classic_hub::feature::keyboard, "POST", "/api/keyboard/" + std::to_string(hub_keyboard.request) + "/dismiss", "{}", 15, [](const classic_hub::Reply &) {});
+    close_keyboard(false, "");
+    return true;
+}
+
+void Steam_Utils::steam_run_every_runcb(void *object)
+{
+    reinterpret_cast<Steam_Utils *>(object)->RunCallbacks();
+}
+
+void Steam_Utils::RunCallbacks()
+{
+    std::lock_guard<std::recursive_mutex> lock(global_mutex);
+    if (hub_keyboard.open && !hub_keyboard.asking && std::chrono::steady_clock::now() >= hub_keyboard.ask_next) ask_about_keyboard();
 }
 
 // return the number of seconds since the user
@@ -272,9 +379,12 @@ SteamAPICall_t Steam_Utils::CheckFileSignature( const char *szFileName )
 // Activates the Big Picture text input dialog which only supports gamepad input
 bool Steam_Utils::ShowGamepadTextInput( EGamepadTextInputMode eInputMode, EGamepadTextInputLineMode eLineInputMode, const char *pchDescription, uint32 unCharMax, const char *pchExistingText )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%i %i %u", (int)eInputMode, (int)eLineInputMode, unCharMax);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    return open_keyboard(false, {
+        {"kind", "text"}, {"inputMode", (int)eInputMode}, {"lineMode", (int)eLineInputMode}, {"maxChars", unCharMax},
+        {"description", std::string(pchDescription ? pchDescription : "")}, {"existingText", std::string(pchExistingText ? pchExistingText : "")},
+    });
 }
 
 bool Steam_Utils::ShowGamepadTextInput( EGamepadTextInputMode eInputMode, EGamepadTextInputLineMode eLineInputMode, const char *pchDescription, uint32 unCharMax )
@@ -287,16 +397,23 @@ bool Steam_Utils::ShowGamepadTextInput( EGamepadTextInputMode eInputMode, EGamep
 // Returns previously entered text & length
 uint32 Steam_Utils::GetEnteredGamepadTextLength()
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return 0;
+    // with the 0 at the end, games make their buffer just that big
+    return entered_text ? static_cast<uint32>(entered_text->size() + 1) : 0;
 }
 
 bool Steam_Utils::GetEnteredGamepadTextInput( char *pchText, uint32 cchText )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%p %u", pchText, cchText);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    if (!pchText || !cchText || !entered_text) return false;
+    const auto &text = *entered_text;
+    size_t length = std::min<size_t>(text.size(), cchText - 1);
+    while (length < text.size() && length && ((unsigned char)text[length] & 0xC0) == 0x80) --length; // not inside a character
+    memcpy(pchText, text.data(), length);
+    pchText[length] = 0;
+    return true;
 }
 
 
@@ -332,9 +449,8 @@ void Steam_Utils::SetOverlayNotificationInset( int nHorizontalInset, int nVertic
 // a game can be added as a non-steam game to the developers library to test this feature
 bool Steam_Utils::IsSteamInBigPictureMode()
 {
-    PRINT_DEBUG_TODO();
-    std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    PRINT_DEBUG_ENTRY();
+    return classic_hub::big_picture();
 }
 
 
@@ -451,9 +567,11 @@ bool Steam_Utils::IsSteamRunningOnSteamDeck()
 // The text field position is specified in pixels relative the origin of the game window and is used to position the floating keyboard in a way that doesn't cover the text field
 bool Steam_Utils::ShowFloatingGamepadTextInput( EFloatingGamepadTextInputMode eKeyboardMode, int nTextFieldXPosition, int nTextFieldYPosition, int nTextFieldWidth, int nTextFieldHeight )
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG("%i", (int)eKeyboardMode);
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return false;
+    return open_keyboard(true, {
+        {"kind", "keyboard"}, {"mode", (int)eKeyboardMode}, {"x", nTextFieldXPosition}, {"y", nTextFieldYPosition}, {"width", nTextFieldWidth}, {"height", nTextFieldHeight},
+    });
 }
 
 // In game launchers that don't have controller support you can call this to have Steam Input translate the controller input into mouse/kb to navigate the launcher
@@ -465,16 +583,16 @@ void Steam_Utils::SetGameLauncherMode( bool bLauncherMode )
 
 bool Steam_Utils::DismissFloatingGamepadTextInput()
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return true;
+    return dismiss_keyboard(true);
 }
 
 bool Steam_Utils::DismissGamepadTextInput()
 {
-    PRINT_DEBUG_TODO();
+    PRINT_DEBUG_ENTRY();
     std::lock_guard<std::recursive_mutex> lock(global_mutex);
-    return true;
+    return dismiss_keyboard(false);
 }
 
 ESteamHardwareType Steam_Utils::IsRunningOnSteamHardware()
