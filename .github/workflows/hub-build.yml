@@ -1,0 +1,203 @@
+name: "Hub build"
+
+# Builds the Windows dlls the way tools/win7-clangcl/README.md describes, on the same OS and CPU architecture.
+# Every run uploads them as artifacts, a hub-* tag also makes a release.
+
+on:
+  push:
+    branches: ["dev"]
+    tags: ["hub-*"]
+    paths-ignore: ["**/*.md"] # doesn't apply to tags
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# dev and its tag are usually pushed together: the second one waits and finds everything in the caches
+concurrency:
+  group: hub-build-${{ github.sha }}
+
+env:
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "6d56d28537a86f37aa3d041318898f25ee3100c6b6ec332ad873c28faf37be23"
+  PREMAKE_TAG: "v5.0.0"
+  PREMAKE_COMMIT: "4f6dab3129f86832c9ed745c69438fcaa5fee460"
+  ABSL_TAG: "20250512.1" # the version the bundled protobuf wants
+  ABSL_COMMIT: "76bb24329e8bf5f39704eb10d21b9a80befa7c81"
+  SCCACHE_CACHE_SIZE: "600M"
+
+jobs:
+  build:
+    runs-on: "ubuntu-26.04-arm"
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: "Paths and names"
+        run: |
+          {
+            echo "TC=$RUNNER_TEMP/wintc"
+            echo "ABSL_SRC=$RUNNER_TEMP/abseil-cpp"
+            echo "PREMAKE=$GITHUB_WORKSPACE/build/premake5"
+            echo "SCCACHE_DIR=$RUNNER_TEMP/sccache"
+            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "VERSION=$GITHUB_REF_NAME"; else echo "VERSION=hub-${GITHUB_SHA::8}"; fi
+          } >> "$GITHUB_ENV"
+
+      - name: "Packages"
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang lld llvm cmake ninja-build 7zip sccache build-essential uuid-dev
+          # the image has newer versions of cmake and ninja in /usr/local/bin, use Ubuntu's like the README
+          echo /usr/bin >> "$GITHUB_PATH"
+          echo "CMAKE_VERSION=$(/usr/bin/cmake --version | head -1 | cut -d' ' -f3)" >> "$GITHUB_ENV"
+          clang --version | head -1
+
+      # Microsoft's files are downloaded from Microsoft every time and never end up in a cache or an artifact.
+      # The repo's owner accepted the license: https://go.microsoft.com/fwlink/?LinkId=2086102
+      - name: "MSVC CRT and Windows SDK"
+        working-directory: ${{ runner.temp }}
+        run: |
+          name="xwin-$XWIN_VERSION-aarch64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o xwin.tar.gz "https://github.com/Jake-Shadle/xwin/releases/download/$XWIN_VERSION/$name.tar.gz"
+          echo "$XWIN_SHA256  xwin.tar.gz" | sha256sum -c
+          tar xzf xwin.tar.gz
+          "$name/xwin" --accept-license --cache-dir "$PWD/xwin-cache" --arch x86,x86_64 list
+          "$name/xwin" --accept-license --cache-dir "$PWD/xwin-cache" --arch x86,x86_64 splat --output "$PWD/xwin-sdk" > xwin.log 2>&1 || { tail -50 xwin.log; exit 1; }
+          rm -rf xwin-cache
+          XWIN="$PWD/xwin-sdk" OUT="$TC" "$GITHUB_WORKSPACE/tools/win7-clangcl/gen-toolchain.sh"
+
+      - name: "Find built dependencies"
+        id: deps
+        uses: actions/cache/restore@v5
+        with:
+          key: hub-deps-${{ runner.arch }}-cmake${{ env.CMAKE_VERSION }}-${{ env.PREMAKE_TAG }}-${{ env.ABSL_TAG }}-${{ hashFiles('premake5-deps.lua', 'tools/win7-clangcl/build-deps.sh', 'tools/win7-clangcl/gen-proto.sh', 'tools/win7-clangcl/gen-toolchain.sh', 'dll/**/*.proto') }}
+          path: &deps-paths |
+            build/premake5
+            build/deps/win/clangcl/*/install32
+            build/deps/win/clangcl/*/install64
+            build/deps/win/clangcl/libssq/include
+            build/deps/win/clangcl/libssq/build*/*.lib
+            build/deps/win/clangcl/ingame_overlay/deps/*/install32
+            build/deps/win/clangcl/ingame_overlay/deps/*/install64
+            proto_gen
+
+      - name: "Build premake"
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          src="$RUNNER_TEMP/premake-core"
+          git -c advice.detachedHead=false clone -q --depth 1 --branch "$PREMAKE_TAG" https://github.com/premake/premake-core "$src"
+          [ "$(git -C "$src" rev-parse HEAD)" = "$PREMAKE_COMMIT" ]
+          make -C "$src" -f Bootstrap.mak linux -j"$(nproc)" > "$RUNNER_TEMP/premake.log" 2>&1 || { tail -50 "$RUNNER_TEMP/premake.log"; exit 1; }
+          mkdir -p build
+          cp "$src/bin/release/premake5" "$PREMAKE"
+          "$PREMAKE" --version
+
+      - name: "Build dependencies"
+        if: steps.deps.outputs.cache-hit != 'true'
+        env:
+          GBE_NO_SCCACHE: "1"
+        run: |
+          git submodule update --init --depth 1 third-party/deps/common
+          git -c advice.detachedHead=false clone -q --depth 1 --branch "$ABSL_TAG" https://github.com/abseil/abseil-cpp "$ABSL_SRC"
+          [ "$(git -C "$ABSL_SRC" rev-parse HEAD)" = "$ABSL_COMMIT" ]
+          build() { # the output is only interesting when it fails
+            echo "== $*"
+            "$@" > "$RUNNER_TEMP/deps.log" 2>&1 || { grep -E 'error|FAILED' "$RUNNER_TEMP/deps.log" | head -40; tail -80 "$RUNNER_TEMP/deps.log"; exit 1; }
+          }
+          build tools/win7-clangcl/build-deps.sh 64 --all-ext
+          build tools/win7-clangcl/build-deps.sh 64 --all-build
+          build tools/win7-clangcl/build-deps.sh 32 --all-build
+          build tools/win7-clangcl/gen-proto.sh
+          cd build/deps/win/clangcl
+          for bits in 32 64; do
+            for lib in libssq zlib mbedtls curl protobuf opus portaudio sdl ingame_overlay ingame_overlay/deps/System ingame_overlay/deps/mini_detour; do
+              [ -d "$lib/install$bits" ] || { echo "missing: $lib/install$bits"; exit 1; }
+              grep -q '^  FLAGS = .*/O2' "$lib/build$bits/build.ninja" || { echo "built without optimizations: $lib"; exit 1; }
+            done
+          done
+
+      - name: "Keep built dependencies"
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+          path: *deps-paths
+
+      - name: "Find compiler cache"
+        uses: actions/cache/restore@v5
+        with:
+          key: hub-sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: hub-sccache-
+          path: ${{ runner.temp }}/sccache
+
+      - name: "Build x64"
+        run: tools/win7-clangcl/build-emu.sh x64
+
+      - name: "Build x86"
+        run: tools/win7-clangcl/build-emu.sh x86
+
+      - name: "Build relay_test"
+        run: |
+          PATH="$TC/x64/bin:$PATH" cl /nologo /std:c++17 /O2 /MT /EHsc /DNDEBUG /Isdk /I. tools/relay_test/relay_test.cpp \
+            /Fo"$RUNNER_TEMP/relay_test.obj" /link /out:"$RUNNER_TEMP/relay_test.exe" /subsystem:console
+          sccache --show-stats
+
+      - name: "Keep compiler cache"
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v5
+        with:
+          key: hub-sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sccache
+
+      - name: "Check that Windows 7 can load them"
+        working-directory: build-clangcl/win/ninja/release
+        run: |
+          for f in regular/x64/steam_api64.dll regular/x86/steam_api.dll steamclient_experimental/steamclient{,64}.dll; do ls -l "$f"; done
+          find . -name '*.dll' -o -name '*.exe' | while read -r f; do
+            llvm-objdump -p "$f" | awk -v f="$f" '/DLL Name:/ {print tolower($3), f}'
+          done | sort > "$RUNNER_TEMP/imports.txt"
+          cut -d' ' -f1 "$RUNNER_TEMP/imports.txt" | uniq -c
+          if grep -E '^(xinput1_4\.|api-ms-win-|vcruntime|msvcp|ucrtbase)' "$RUNNER_TEMP/imports.txt"; then
+            echo "::error::these aren't part of Windows 7"
+            exit 1
+          fi
+
+      - name: "Pack"
+        run: |
+          release="$GITHUB_WORKSPACE/build-clangcl/win/ninja/release"
+          mkdir -p "$RUNNER_TEMP/out" && cd "$RUNNER_TEMP/out"
+          # what GameNative ships in assets/steam_relay
+          tar --owner=0 --group=0 --numeric-owner --mode=644 --mtime="@$(git -C "$GITHUB_WORKSPACE" log -1 --format=%ct)" \
+            -C "$release/steamclient_experimental" -cf - steamclient.dll steamclient64.dll | xz -9e -T1 > "gbe_fork-$VERSION.txz"
+          find "$release" -name '*.lib' -delete
+          cp "$RUNNER_TEMP/relay_test.exe" "$release/tools/"
+          mv "$release" "$RUNNER_TEMP/gbe_fork-$VERSION-win7"
+          7z a -mx9 "gbe_fork-$VERSION-win7.7z" "$RUNNER_TEMP/gbe_fork-$VERSION-win7" > /dev/null
+          sha256sum * | tee "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: gbe_fork-${{ env.VERSION }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: "ubuntu-26.04-arm"
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: gbe_fork-${{ github.ref_name }}
+          path: out
+      - name: "Make the release"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd out && sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes ./*
